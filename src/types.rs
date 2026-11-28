@@ -25,7 +25,9 @@ pub struct WebAuthnAssertion {
     /// clientDataJSON bytes from the WebAuthn assertion.
     pub client_data_json: Bytes,
     /// The secp256r1 (P-256) signature over SHA-256(authenticatorData || SHA-256(clientDataJSON)).
-    /// DER-encoded, as produced by WebAuthn authenticators.
+    /// Raw 64-byte fixed-size encoding: 32-byte big-endian r followed by 32-byte big-endian s.
+    /// WebAuthn authenticators return DER-encoded ECDSA signatures; callers must convert to this
+    /// fixed-size r||s format before passing to the contract.
     pub signature: BytesN<64>,
 }
 

@@ -5,6 +5,39 @@ Each entry records what changed, why, and which branch it landed on.
 
 ---
 
+## 2026-11-28 — fix/check-auth-tests (Task 1: End-to-end `__check_auth` tests with real P-256 signatures)
+
+### Changes
+- Added `p256 = { version = "0.13.2", features = ["ecdsa"] }`, `sha2 = { version = "0.10", ... }`, and `rand_core = { version = "0.6", ... }` as dev-dependencies in `Cargo.toml`. Both `p256 0.13.2` and `sha2 0.10.9` were already in the dependency graph pulled by `soroban-env-host`; the `ecdsa` feature enables `SigningKey` / `sign_prehash`. Neither crate is compiled into the WASM artifact.
+- Rewrote `src/test.rs`: fixed 3 pre-existing `needless_range_loop` clippy warnings in the fake-data helpers (`make_public_key`, `make_auth_data`); kept all 50 existing tests intact.
+- Added `P256TestKey` struct with `make_assertion` helper that constructs a fully spec-compliant WebAuthn assertion: `clientDataJSON = {"type":"webauthn.get","challenge":"<base64url(payload)>","origin":"<origin>","crossOrigin":false}`, `authenticatorData = rpIdHash || flags || counter(BE-u32)`, signs `SHA-256(authenticatorData || SHA-256(clientDataJSON))`, normalises the signature to low-S form (required by Soroban's `secp256r1_verify`).
+- Added `invoke_check_auth` helper using `env.try_invoke_contract_check_auth::<AccountError>`.
+- Added 11 `check_auth_*` end-to-end tests: valid assertion accepted; counter 0→1→5, replay rejected with `CounterNotIncreased`, then 6 accepted; counter=0 compatibility mode (two 0/0 passes, then strict mode after first nonzero); wrong challenge → `ChallengeMismatch`; wrong origin → `OriginMismatch`; type=webauthn.create → `InvalidType`; unknown credential id → `CredentialNotFound`; wrong key → host panic surfaced as `Err(Err(Abort))`; tampered authenticatorData → rejected; tampered clientDataJSON → rejected; two credentials each verify only with their own key.
+- Corrected misleading doc comment on `WebAuthnAssertion::signature` in `src/types.rs`: was "DER-encoded", actually raw 64-byte r||s.
+- Corrected comment near line 198 (now restructured) of `src/test.rs` that said `__check_auth` was "exercised in integration tests" — superseded by the new real-signature tests.
+- Added Task 2 failing tests that reproduce the `execute_recovery` duplicate-credential bug (see next changelog entry for the fix).
+- Added Task 3 behaviour-documentation tests: `behaviour_zero_timelock_is_accepted`, `behaviour_threshold_above_guardian_count_after_remove_blocks_execution`, `behaviour_remove_guardian_clears_pending_recovery`, `behaviour_approve_after_execute_fails_with_no_recovery_pending`.
+- Committed test snapshots for all new tests.
+
+### Why
+No test previously exercised `__check_auth` with a real P-256 signature; a comment in the source falsely claimed this was covered by integration tests that did not exist. The contract's most critical security function was unverified.
+
+Low-S normalisation is required by Soroban's `secp256r1_verify` host function (`ecdsa_signature_from_bytes` rejects high-S with `InvalidInput`). The `p256` crate's `sign_prehash` may produce high-S; without `normalize_s()` the tests fail on roughly half of all message hashes.
+
+### Verification
+```
+cargo fmt --all -- --check    # exit 0
+cargo clippy --all-targets -- -D warnings    # exit 0 (3 warnings on main fixed)
+cargo clippy --target wasm32v1-none -- -D warnings    # exit 0
+cargo test --locked    # 67 passed; 2 failed (Task 2 bug-reproduction tests, expected)
+cargo build --target wasm32v1-none --release    # exit 0
+```
+
+### Limits
+The 2 failing tests (`test_recovery_duplicate_credential_id_rejected`, `test_recovery_execute_fails_if_credential_added_after_initiate`) are intentional — they reproduce the Task 2 bug before the fix is applied. They will pass after the Task 2 contract fix in the next commit.
+
+---
+
 ## 2026-09-25
 
 ### Branch: `feat/tests`
