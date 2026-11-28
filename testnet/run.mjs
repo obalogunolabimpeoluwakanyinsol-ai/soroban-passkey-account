@@ -1968,7 +1968,6 @@ async function main() {
   log('SUMMARY');
   log('=================================================================');
   log(`  Contract ID:  ${contractId}`);
-  log(`  WASM hash:    ${wasmHash}`);
   log(`  Explorer:     ${EXPLORER_BASE}/contract/${contractId}`);
   log(`  Elapsed:      ${elapsed}s`);
   log('');
