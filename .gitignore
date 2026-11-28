@@ -1,1 +1,7 @@
 target/
+# test_snapshots/ is intentionally NOT ignored.
+# The snapshot files record expected Soroban host state for each test run.
+# Committing them catches unintended changes to contract serialisation or
+# storage layout. If a code change legitimately alters contract state, the
+# snapshot files must be regenerated (by running cargo test) and committed
+# alongside the change.

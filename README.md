@@ -4,13 +4,15 @@ A Soroban custom account contract that lets users authenticate with a **WebAuthn
 
 Built for the Stellar network using Soroban's native secp256r1 (P-256) host function for signature verification.
 
+**This contract has not been professionally audited and has not been deployed on mainnet.**
+
 ---
 
 ## Why this matters
 
 Seed phrases are the single biggest UX and security failure point in crypto wallets — they're confusing to create, easy to lose, and dangerous to store. This contract replaces them with Face ID, fingerprint, or a hardware key: authentication people already know how to use, backed by hardware that never exposes the private key.
 
-That's not just a developer convenience. Poor onboarding UX (seed phrases) is a major reason mainstream users avoid crypto applications. A working passkey account model is a building block other Soroban teams can adopt directly, so its benefit compounds across the ecosystem. And with guardian-based social recovery (now implemented), the model is viable for real production products: if a user loses a device, recovery is possible without reintroducing a seed phrase.
+That's not just a developer convenience. Poor onboarding UX (seed phrases) is a major reason mainstream users avoid crypto applications. A working passkey account model is a building block other Soroban teams can adopt directly, so its benefit compounds across the ecosystem. And with guardian-based social recovery (now implemented), the model is viable for real products: if a user loses a device, recovery is possible without reintroducing a seed phrase.
 
 ---
 
@@ -95,12 +97,12 @@ Recovery flow (when passkeys are lost):
                                                          Recovery cleared immediately
 ```
 
-**Security guarantees:**
-- The timelock cannot be bypassed by any guardian under any condition
+**Recovery properties (each is test-backed — see `docs/claims-audit.md`):**
 - `execute_recovery` re-checks both timelock and approval count at execution time
 - Approvals from guardians removed mid-recovery are discarded at execution time
 - If threshold is never set, execute_recovery defaults to requiring ALL guardians
 - Guardians have zero signing power — they cannot initiate normal transactions
+- Recovery cannot add a credential id that is already registered
 
 ---
 
@@ -146,11 +148,14 @@ pub struct WebAuthnAssertion {
     pub credential_id: Bytes,         // which passkey to verify against
     pub authenticator_data: Bytes,    // raw authenticatorData from the WebAuthn response
     pub client_data_json: Bytes,      // raw clientDataJSON from the WebAuthn response
-    pub signature: BytesN<64>,        // raw P-256 signature (r || s, 32 bytes each)
+    pub signature: BytesN<64>,        // raw P-256 signature: 32-byte big-endian r || 32-byte big-endian s
 }
 ```
 
-A companion JS SDK for generating this from a browser WebAuthn ceremony is a planned future project (see issues).
+The `signature` field is **not** DER-encoded. WebAuthn authenticators return DER-encoded ECDSA
+signatures; the caller is responsible for converting DER to this raw `r || s` format before
+encoding into `signature_args`. A companion JS SDK for handling this conversion is a planned
+future project (see issues).
 
 ---
 
@@ -160,33 +165,86 @@ Some platform authenticators (Apple Touch ID on some devices, Windows Hello, cer
 
 **This contract's rule:** if a credential's stored counter is 0 AND the asserted counter in the authenticatorData is also 0, counter checking is disabled for that credential. This matches the WebAuthn spec's own guidance (§6.1). Once a credential has ever reported a non-zero counter, strict incrementing is enforced.
 
+**Limitation:** once a credential enters counter=0 compatibility mode (by never reporting a non-zero counter), there is no counter-based replay defence for that credential. The challenge binding (signature payload tied to a specific transaction) still provides transaction-level uniqueness, but counter cloning detection is unavailable.
+
 ---
 
 ## Security properties
 
-| Property | Implementation |
-|---|---|
-| Signature verification | Soroban native `secp256r1_verify` host function |
-| Replay defense | Signature counter checked per credential, stored atomically |
-| Origin phishing prevention | `origin` field in clientDataJSON validated against allow-list |
-| Multi-device backup | Multiple credentials per account, independent counters |
-| Last-signer protection | `remove_signer` blocked when only one credential remains |
-| Recovery | Guardian network with mandatory timelock and threshold |
-| Guardian isolation | Guardians cannot sign transactions; zero signing power |
+The following properties are implemented in the contract code. Each marked `test-backed`
+has a corresponding test in `src/test.rs`; see `docs/claims-audit.md` for the full table.
+
+| Property | Implementation | Status |
+|---|---|---|
+| Signature verification | Relies on the Soroban host's `secp256r1_verify` function | test-backed |
+| Replay defence | Signature counter checked per credential, stored atomically | test-backed |
+| Origin phishing prevention | `origin` field in clientDataJSON validated as exact string match | test-backed |
+| Multi-device backup | Multiple credentials per account, independent counters | test-backed |
+| Last-signer protection | `remove_signer` blocked when only one credential remains | test-backed |
+| Recovery | Guardian network with mandatory timelock and threshold | test-backed |
+| Guardian isolation | Guardians cannot sign transactions; zero signing power | test-backed |
+
+---
+
+## Known limitations
+
+The following limitations are present in the current implementation. They are design choices
+or known gaps, not necessarily bugs. See also `SECURITY.md`.
+
+- **No `rpIdHash` or flag validation.** The contract does not check the `rpIdHash` (bytes 0–31
+  of `authenticatorData`) or the user-presence / user-verification flags (byte 32). Origin is
+  checked as an exact string match instead, which provides phishing resistance but does not
+  enforce WebAuthn's binding to a specific relying party ID.
+
+- **`clientDataJSON` parsed by byte scanning.** Fields are located by scanning for literal
+  byte sequences (`"origin":"`, `"challenge":"`, `"type":"`), not by a full JSON parser. The
+  first matching occurrence is used. Unusual field ordering or JSON that embeds these sequences
+  in other values could produce incorrect results, though no such case is known.
+
+- **Counter=0 compatibility mode disables counter replay defence.** Credentials that never
+  report a non-zero counter have no counter-based replay detection. Transaction uniqueness
+  still relies on the challenge binding (signature payload).
+
+- **Zero timelock is accepted.** `set_recovery_timelock(0)` is valid. With a zero timelock,
+  `initiate_recovery` and `execute_recovery` can run in the same ledger, removing the delay
+  that gives an owner time to cancel a malicious recovery attempt.
+
+- **One guardian with threshold 1 can complete recovery.** A guardian set with `threshold=1`
+  means any single guardian can execute recovery after the timelock. This is an explicit
+  trust assumption the owner accepts when setting the threshold.
+
+- **Threshold can be left higher than guardian count.** Removing a guardian after
+  `set_recovery_threshold` does not automatically lower the threshold. If the threshold
+  exceeds the remaining guardian count, recovery becomes impossible until the owner
+  explicitly lowers the threshold.
+
+- **No on-chain credential enumeration beyond `list_credentials`.** There is no way to
+  discover credentials from outside the contract other than by calling `list_credentials`.
+
+- **Not professionally audited.** This contract has not been reviewed by an independent
+  security firm.
+
+- **Not deployed on mainnet.** Real-network behaviour has not been verified. All tests run
+  in Soroban's test environment using the host's mock implementation.
 
 ---
 
 ## Building
 
 ```bash
-# Install Rust and the wasm32 target
+# Install Rust and the wasm32 target (or rely on rust-toolchain.toml)
 rustup target add wasm32v1-none
 
 # Build the contract
-cargo build --target wasm32v1-none --release
+cargo build --target wasm32v1-none --release --locked
 
 # Run tests
-cargo test
+cargo test --locked
+
+# Check formatting and lints
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --target wasm32v1-none -- -D warnings
 ```
 
 ## Deploying

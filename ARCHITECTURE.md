@@ -34,6 +34,12 @@
 │               signature_args: WebAuthnAssertion,                    │
 │               auth_contexts: Vec<Context>)                          │
 │                                                                     │
+│  Step 0: Validate clientDataJSON fields (before any crypto)         │
+│    (a) type must be exactly "webauthn.get"                          │
+│        → InvalidType if not                                         │
+│    (b) challenge must be base64url(signature_payload)               │
+│        → ChallengeMismatch if not                                   │
+│                                                                     │
 │  Step 1: Look up credential                                         │
 │    stored = storage.get(credential_id)                              │
 │    → CredentialNotFound if missing                                  │
@@ -66,6 +72,11 @@
 │  return Ok(())  <- auth approved, transaction executes              │
 └─────────────────────────────────────────────────────────────────────┘
 ```
+
+## Not audited
+
+This contract has not been professionally audited and has not been deployed on mainnet.
+See `docs/claims-audit.md` for the complete list of verified and unverified claims.
 
 ## Social recovery flow
 
@@ -112,15 +123,18 @@ Recovery (when all passkeys are lost):
 
 ## secp256r1_verify host function
 
-Soroban exposes `env.crypto().secp256r1_verify(pubkey, hash, sig)` as a native host function. This is:
+Soroban exposes `env.crypto().secp256r1_verify(pubkey, hash, sig)` as a native host function.
+This contract relies on it for P-256 signature verification. This repository does not audit
+the host function's implementation; issues with it should be reported to the Stellar core team.
 
-- **Audited** — implemented in the Soroban host, not in contract code
-- **Gas-cheap** — native host calls cost far less than equivalent Wasm computation
-- **Correct** — no hand-rolled ECDSA; we do not implement this ourselves
+The contract does not implement ECDSA itself. The host function accepts:
 
-The public key is an uncompressed P-256 point: `0x04 || X (32 bytes) || Y (32 bytes)` = 65 bytes total.
-
-The signature is raw 64 bytes: `r (32 bytes) || s (32 bytes)`. WebAuthn authenticators produce DER-encoded signatures — the companion JS SDK (future project) is responsible for converting DER to raw before encoding into `signature_args`.
+- **Public key:** uncompressed P-256 point: `0x04 || X (32 bytes) || Y (32 bytes)` = 65 bytes.
+- **Signature:** raw 64 bytes: `r (32 bytes) || s (32 bytes)`. The host rejects high-S
+  signatures (`ecdsa_signature_from_bytes` returns `InvalidInput` for high-S). WebAuthn
+  authenticators produce DER-encoded signatures — callers must convert DER to raw `r || s`
+  before encoding into `signature_args`. A companion JS SDK (future project) will handle
+  this conversion.
 
 ## Storage layout
 
@@ -170,3 +184,24 @@ src/
 ├── storage.rs    Storage key enum and typed read/write helpers (incl. recovery state)
 └── test.rs       Unit tests (existing passkey + new recovery tests)
 ```
+
+## Threat model
+
+| Threat | What the contract does | Test coverage | Status |
+|---|---|---|---|
+| Attacker presents a valid signature for a different transaction | Challenge check: clientDataJSON must encode the exact 32-byte `signature_payload` | `check_auth_wrong_challenge_rejected` | test-backed |
+| Attacker replays a previously accepted assertion | Counter check: `asserted > stored` required after first non-zero counter | `check_auth_counter_increment_and_replay_rejected` | test-backed |
+| Attacker presents a valid assertion from a different origin (phishing) | Origin check: exact string match against the allow-listed origin | `check_auth_wrong_origin_rejected` | test-backed |
+| Attacker uses a registration assertion instead of an authentication assertion | Type check: `"type"` field must be `"webauthn.get"` | `check_auth_wrong_type_rejected` | test-backed |
+| Attacker presents a signature made by a different key | `secp256r1_verify` rejects the signature | `check_auth_wrong_key_signature_rejected` | test-backed |
+| Attacker tampers with authenticatorData or clientDataJSON after signing | The signed message hash changes; `secp256r1_verify` rejects | `check_auth_tampered_authenticator_data_rejected`, `check_auth_tampered_client_data_json_rejected` | test-backed |
+| Attacker tries to add themselves as a signer via `add_signer` | `add_signer` requires `current_contract_address().require_auth()` — only an existing passkey signer can satisfy this | `test_add_signer_requires_auth` | test-backed |
+| Guardian tries to sign a transaction or add themselves as a signer | Guardians are not in `CredentialList`; `add_signer` requires passkey signer auth | `test_recovery_guardian_cannot_sign_normal_tx` | test-backed |
+| Guardian proposes recovery with a credential id that is already registered | `initiate_recovery` checks for duplicate before storing the request | `test_recovery_duplicate_credential_id_rejected` | test-backed |
+| Credential id added between initiate and execute circumvents the duplicate check | `execute_recovery` re-checks at execution time | `test_recovery_execute_fails_if_credential_added_after_initiate` | test-backed |
+| Attacker removes all guardians to run a 0-approval recovery | `execute_recovery` enforces a hard floor of 1 valid approval | `test_recovery_zero_approvals_after_all_guardians_removed_is_blocked` | test-backed |
+| Attacker resets the timelock clock by spamming `initiate_recovery` | A second initiate while one is pending fails with `RecoveryAlreadyPending` | `test_recovery_second_initiate_while_pending_fails` | test-backed |
+| Front-running the constructor to register a different first signer | Constructor runs atomically with deployment; no separate init step exists | `test_constructor_sets_state` | test-backed |
+| Credentials or recovery state expire due to ledger archival | TTL extended on every read and write | `test_instance_ttl_bumped_after_write` (instance; persistent path: code-only) | partial |
+| Authenticator cloning (counter not checked for counter=0 credentials) | Counter=0 compatibility mode: no counter defence for these credentials. Mitigation: challenge binding still provides transaction uniqueness | None for the cloning gap specifically | code-only |
+| `rpIdHash` mismatch (assertion from wrong relying party) | Not checked. Origin string check provides some protection but `rpIdHash` is not validated | None | code-only |
