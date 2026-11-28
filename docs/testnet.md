@@ -257,3 +257,25 @@ What changed:
 - Duplicate `WASM hash:` log line removed from `main()` (it was already logged inside `uploadWasm`).
 
 The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
+
+---
+
+## Findings — rejection checks could not see contract error codes (fix/rejection-error-codes)
+
+After `fix/sim-auth-shape`, P1 and P2 passed live on testnet. P2 proved that a real passkey-signed on-chain transaction was accepted: the signer list went from 1 to 2 and the stored counter became 1.
+
+Every rejection check (P3, P4, P6, P7, P8) then failed in a consistent pattern. The host returned `HostError: Error(Auth, InvalidAction)` with no contract error code in the string. The harness matched on `Error(Contract, #N)` in the top-level error string — which was never there. P5 "passed" only because it accepted any rejection; it was never confirming a typed error.
+
+The root cause: when a custom account's `__check_auth` returns a typed `AccountError`, the Soroban host re-wraps it in a generic `Error(Auth, InvalidAction)` at the simulation top level. The contract error code appears only in the diagnostic events (`sim.events: xdr.DiagnosticEvent[]`), as an `ScVal` of type `scvError` whose `ScError` arm is `sceContract(N)`.
+
+What changed:
+
+- `extractContractErrorCodes(sim)` added to `testnet/lib.mjs`: collects contract error codes from both `sim.error` (string regex) and `sim.events` (recursive `scvError`/`sceContract` walk through topics, data, nested vecs and maps). Returns `{ codes, texts }` where `texts` are human-readable event summaries for failure messages.
+- `AUTH_ERROR_NAMES` map added to `testnet/lib.mjs`: numeric code → variant name from `src/types.rs`. A test in `testnet/test/error-codes.mjs` parses the Rust source and fails if the map ever diverges.
+- `judgeRejection(sim, expectedCode, label)` and `debugDumpSim(label, sim)` added to `run.mjs`. `HARNESS_DEBUG_SIM=1` prints raw error strings and event XDR for every rejection check without changing pass/fail logic.
+- Every rejection check now requires the expected contract code to appear in the extracted codes. A generic `Error(Auth, InvalidAction)` with no contract code is a FAIL, not a pass.
+- P5 (wrong key): `secp256r1_verify` panics at the host level before `__check_auth` returns a typed error. The Rust test `check_auth_wrong_key_rejected` asserts only `is_err()`, not a specific code. P5 now expects code `#5` (`InvalidSignature`) and will FAIL if the host does not emit it, confirming the actual host behaviour on the next run.
+- P3 knock-on fixed: a `p3CredId3Registered` flag prevents P9 from attempting to remove an unregistered `credId3` when P3's counter=2 step did not complete.
+- Offline tests in `testnet/test/error-codes.mjs` cover all extraction paths and the name-map/Rust-source agreement check.
+
+The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
