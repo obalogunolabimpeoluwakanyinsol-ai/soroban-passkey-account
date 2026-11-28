@@ -844,3 +844,104 @@ node run.mjs --preflight
 - The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
 - SDK stays pinned at 13.3.0.
 - `docs/claims-audit.md` live-evidence rows remain `not yet run`.
+
+---
+
+## 2026-11-28 — fix/rejection-error-codes (Tasks 1–5: Read contract error codes from diagnostic events)
+
+### Changes
+
+**Task 1 — `extractContractErrorCodes` and `AUTH_ERROR_NAMES` added to `testnet/lib.mjs`**
+
+- `AUTH_ERROR_NAMES`: `Map<number, string>` from AccountError numeric code to variant name, copied from `src/types.rs`. Covers all 18 variants (codes 1–18).
+- `extractContractErrorCodes(sim)`: pure, offline-testable. Returns `{ codes: number[], texts: string[] }`.
+  - Source 1: scans `sim.error` with `/Error\(Contract,\s*#(\d+)\)/g`.
+  - Source 2: walks every `xdr.DiagnosticEvent` in `sim.events` recursively. For each `ScVal`, if its switch is `scvError` and the `ScError` arm is `sceContract`, records the numeric code. Handles `scvVec` (array items) and `scvMap` (keys and values) recursively. Each event is wrapped in a try/catch; a bad event is skipped and noted in `texts`. Capped at 20 events × 300 chars.
+  - Codes are de-duplicated in first-appearance order.
+  - `texts` contains short human-readable summaries of each event (topics rendered as `sym:...`, `str:...`, `err:Contract(Name)`, etc., plus index and data) for use in failure messages.
+
+**Task 2 — Rejection checks now require the specific contract code**
+
+- `judgeRejection(sim, expectedCode, label)`: module-internal helper that calls `extractContractErrorCodes(sim)` and returns `{ ok, message, codes, texts }`.
+  - `ok: false` if no codes found (e.g. bare `Error(Auth, InvalidAction)`) — includes the full event summary in the message.
+  - `ok: false` if the wrong code is found — names both the expected and found codes using `AUTH_ERROR_NAMES`.
+  - `ok: true` only when `expectedCode` is in `codes`.
+- `debugDumpSim(label, sim)`: logs raw `sim.error` and base64 of each event when `HARNESS_DEBUG_SIM=1`. Off by default; never changes pass/fail logic.
+- `expectSimulationError` rewritten: `expectedErrorName` parameter removed; both the top-level sim failure path and the re-simulation path use `judgeRejection`. A generic `Error(Auth, InvalidAction)` is now a FAIL.
+- `expectGuardianSimulationError` rewritten: same `judgeRejection` logic.
+- Inline P4, P6, P7, P8 bodies updated to use `judgeRejection` with the specific expected code:
+  - P4: code 4 (OriginMismatch). Rust test: `check_auth_wrong_origin_rejected` returns `Err(Ok(AccountError::OriginMismatch))`.
+  - P6: code 16 (ChallengeMismatch). Rust test: `check_auth_wrong_challenge_rejected` returns `Err(Ok(AccountError::ChallengeMismatch))`.
+  - P7: code 17 (InvalidType). Rust test: `check_auth_wrong_type_rejected` returns `Err(Ok(AccountError::InvalidType))`.
+  - P8: code 2 (CredentialNotFound). Rust test: `check_auth_unknown_credential_rejected` returns `Err(Ok(AccountError::CredentialNotFound))`.
+  - P5: code 5 (InvalidSignature). **Finding**: `src/lib.rs` calls `env.crypto().secp256r1_verify()` which panics on a wrong key rather than returning `AccountError::InvalidSignature`. The Rust test `check_auth_wrong_key_rejected` asserts only `is_err()`, not a specific code. `InvalidSignature` = 5 is in the enum but the contract never returns it via `__check_auth`; the host panic surfaces as `Error(Auth, InvalidAction)`. P5 now expects code 5 and will FAIL when no contract code is found, confirming the actual host behaviour on the next live run. This is the correct behaviour — the previous "accept any rejection" was silently masking the absence of a typed error.
+
+**Task 3 — P3 knock-on to P9 eliminated**
+
+- Added `p3CredId3Registered = false` flag before the P3 block.
+- Set to `true` immediately after the counter=2 `callWithPasskeyAuth` succeeds (which registers `credId3` on-chain).
+- Added a comment at that site explaining P9 depends on credId3.
+- P9 has a new guard: `else if (!p3CredId3Registered) { skip('P9', 'P3 did not register credId3 — cannot remove it'); }` — prevents the confusing `Error(WasmVm, InvalidAction)` failure.
+- P3 still records FAIL if either half throws; P9 is simply SKIPPED.
+
+**Task 4 — Offline tests in `testnet/test/error-codes.mjs`**
+
+22 new tests (91 total). Coverage:
+- `AUTH_ERROR_NAMES`: is a Map; has 18 entries; maps known codes; matches `src/types.rs` via regex parse of the enum body (fails if map diverges).
+- `extractContractErrorCodes` from `sim.error`: finds code in a typical HostError string; returns `[]` for `Error(Auth, InvalidAction)` with no events; handles null; handles empty object.
+- `extractContractErrorCodes` from events: code in topic; in data; nested in a vec; nested in a map value; nested in a map key; two codes in order; deduplication; malformed event skipped without throwing; human-readable `texts`.
+- Combined: string + event; deduplication across both sources.
+- `judgeRejection` scenarios (via `extractContractErrorCodes` output): expected 3 found 5 (failure); expected 4 found in events (success); generic auth error gives `[]` (failure).
+
+**Task 5 — `docs/testnet.md` Findings note**
+
+Added a dated entry describing: P1 and P2 passed live; rejection checks could not see contract codes because the host wraps them; the fix reads codes from diagnostic events; `extractContractErrorCodes` / `judgeRejection` mechanics; the P5 host-panic finding; P3–P9 knock-on fix. States the full live run has not yet passed.
+
+### Why
+
+P4–P8 all matched `Error(Contract, #N)` in the top-level error string. The host never puts that string there for `__check_auth` errors — only the diagnostic events carry the typed code. P5 passed unconditionally, masking the fact that it never confirmed a typed error. After this fix, every rejection check is a strict typed assertion.
+
+### Error codes used and Rust tests that confirm them
+
+| Check | Error | Code | Rust test |
+|-------|-------|------|-----------|
+| P3 | CounterNotIncreased | #3 | `check_auth_counter_replay_rejected` |
+| P4 | OriginMismatch | #4 | `check_auth_wrong_origin_rejected` |
+| P5 | InvalidSignature | #5 | `check_auth_wrong_key_rejected` (asserts `is_err()` only; host panics, no typed code) |
+| P6 | ChallengeMismatch | #16 | `check_auth_wrong_challenge_rejected` |
+| P7 | InvalidType | #17 | `check_auth_wrong_type_rejected` |
+| P8 | CredentialNotFound | #2 | `check_auth_unknown_credential_rejected` |
+
+### Verification (real commands and results)
+
+```
+cargo fmt --all -- --check
+# (no output) — exit 0
+
+cargo clippy --all-targets -- -D warnings
+# Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.74s — exit 0
+
+cargo test --locked
+# test result: ok. 69 passed; 0 failed; 0 ignored — exit 0
+
+bash scripts/check_claims.sh
+# claims check: all test-backed claims verified against src/test.rs
+
+cd testnet && node --test test/*.mjs
+# ℹ tests 91
+# ℹ suites 17
+# ℹ pass 91
+# ℹ fail 0
+# ℹ duration_ms 1176.21872
+
+node run.mjs --preflight
+# PREFLIGHT: all checks passed
+# Preflight-only mode: exiting.
+```
+
+### Limits
+
+- The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
+- P5 (wrong key) will FAIL on the next live run because `secp256r1_verify` panics before `__check_auth` returns a typed error code. This is correct and intentional — the old "accept any rejection" was hiding the absence of a typed error.
+- SDK stays pinned at 13.3.0.
+- `docs/claims-audit.md` live-evidence rows remain `not yet run`.

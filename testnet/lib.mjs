@@ -373,3 +373,201 @@ export function withSimAuth(sim, entries) {
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Contract error code helpers
+//
+// In @stellar/stellar-sdk 13.3.0, when a custom account's __check_auth
+// returns a contract error the host wraps it in a generic auth error.
+// The top-level sim.error string contains "HostError: Error(Auth,
+// InvalidAction)" with no contract code.  The real contract code appears
+// only in the diagnostic events (sim.events: xdr.DiagnosticEvent[]) as an
+// ScVal of type scvError with ScError type sceContract.
+// ---------------------------------------------------------------------------
+
+/**
+ * Map from AccountError numeric code to its name in src/types.rs.
+ *
+ * Keep this in sync with the contracterror enum in src/types.rs.
+ * The test in testnet/test/error-codes.mjs parses the Rust source and
+ * fails if this map ever diverges.
+ */
+export const AUTH_ERROR_NAMES = new Map([
+  [1, 'AlreadyInitialized'],
+  [2, 'CredentialNotFound'],
+  [3, 'CounterNotIncreased'],
+  [4, 'OriginMismatch'],
+  [5, 'InvalidSignature'],
+  [6, 'CannotRemoveLastSigner'],
+  [7, 'MalformedClientData'],
+  [8, 'MalformedAuthenticatorData'],
+  [9, 'NotAGuardian'],
+  [10, 'RecoveryAlreadyPending'],
+  [11, 'NoRecoveryPending'],
+  [12, 'AlreadyApproved'],
+  [13, 'ThresholdNotMet'],
+  [14, 'TimelockNotElapsed'],
+  [15, 'InvalidThreshold'],
+  [16, 'ChallengeMismatch'],
+  [17, 'InvalidType'],
+  [18, 'CredentialExists'],
+]);
+
+/**
+ * Walk a single xdr.ScVal recursively, collecting the numeric codes from
+ * every ScError of type sceContract.  Never throws: returns [].
+ *
+ * @param {xdr.ScVal} val
+ * @returns {number[]}
+ */
+function collectCodesFromScVal(val) {
+  if (!val || typeof val.switch !== 'function') return [];
+  const codes = [];
+  try {
+    const name = val.switch().name;
+    if (name === 'scvError') {
+      const err = val.error();
+      if (err && typeof err.switch === 'function' && err.switch().name === 'sceContract') {
+        codes.push(err.value());
+      }
+    } else if (name === 'scvVec') {
+      const items = val.vec();
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          for (const c of collectCodesFromScVal(item)) codes.push(c);
+        }
+      }
+    } else if (name === 'scvMap') {
+      const entries = val.map();
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          for (const c of collectCodesFromScVal(entry.key())) codes.push(c);
+          for (const c of collectCodesFromScVal(entry.val())) codes.push(c);
+        }
+      }
+    }
+  } catch {
+    // malformed value — skip
+  }
+  return codes;
+}
+
+/**
+ * Render an ScVal as a short human-readable string for diagnostics.
+ * Never throws.
+ *
+ * @param {xdr.ScVal} val
+ * @returns {string}
+ */
+function renderScVal(val) {
+  if (!val || typeof val.switch !== 'function') return '?';
+  try {
+    const name = val.switch().name;
+    switch (name) {
+      case 'scvSymbol':  return `sym:${val.sym()}`;
+      case 'scvString':  return `str:${val.str().toString?.() ?? val.str()}`;
+      case 'scvI32':     return `i32:${val.i32()}`;
+      case 'scvU32':     return `u32:${val.u32()}`;
+      case 'scvI64':     return `i64:${val.i64()}`;
+      case 'scvU64':     return `u64:${val.u64()}`;
+      case 'scvBool':    return `bool:${val.b()}`;
+      case 'scvVoid':    return 'void';
+      case 'scvError': {
+        const err = val.error();
+        if (err && typeof err.switch === 'function') {
+          const etype = err.switch().name;
+          if (etype === 'sceContract') {
+            const code = err.value();
+            const ename = AUTH_ERROR_NAMES.get(code) ?? `#${code}`;
+            return `err:Contract(${ename})`;
+          }
+          return `err:${etype}`;
+        }
+        return 'err:?';
+      }
+      default: return name;
+    }
+  } catch {
+    return '?';
+  }
+}
+
+/**
+ * Extract all AccountError contract error codes from a failed simulation.
+ *
+ * Sources checked, in order:
+ *  1. sim.error (string) — matches `Error(Contract, #N)` with a regex.
+ *  2. sim.events (xdr.DiagnosticEvent[]) — walks topics and data of every
+ *     event recursively, collecting scvError values with ScError.sceContract.
+ *
+ * Returns `{ codes, texts }` where:
+ *   - codes: deduplicated number[] in order of first appearance.
+ *   - texts: short human-readable summaries of each event (capped at 20
+ *     events × 300 chars), plus notes about any events that could not be
+ *     decoded.  Useful for failure messages.
+ *
+ * Never throws.  A malformed event is skipped and noted in texts.
+ *
+ * @param {object} sim  SimulateTransactionErrorResponse (or any object)
+ * @returns {{ codes: number[], texts: string[] }}
+ */
+export function extractContractErrorCodes(sim) {
+  const seen = new Set();
+  const codes = [];
+  const texts = [];
+
+  // Source 1: sim.error string scan
+  if (typeof sim?.error === 'string') {
+    const re = /Error\(Contract,\s*#(\d+)\)/g;
+    let m;
+    while ((m = re.exec(sim.error)) !== null) {
+      const code = Number(m[1]);
+      if (!seen.has(code)) {
+        seen.add(code);
+        codes.push(code);
+      }
+    }
+  }
+
+  // Source 2: diagnostic events
+  const events = sim?.events;
+  if (Array.isArray(events)) {
+    const limit = Math.min(events.length, 20);
+    for (let i = 0; i < limit; i++) {
+      const ev = events[i];
+      try {
+        // A DiagnosticEvent has .event() -> ContractEvent -> .body() -> .value() -> topics()/data()
+        const ce = ev.event();
+        const body = ce.body().value();
+        const topics = body.topics();
+        const data = body.data();
+
+        // Collect codes from all topics and data
+        const allVals = [...(Array.isArray(topics) ? topics : []), data];
+        for (const v of allVals) {
+          for (const code of collectCodesFromScVal(v)) {
+            if (!seen.has(code)) {
+              seen.add(code);
+              codes.push(code);
+            }
+          }
+        }
+
+        // Build a short human-readable summary for this event
+        const topicStrs = Array.isArray(topics)
+          ? topics.map(renderScVal).join(', ')
+          : '?';
+        const dataStr = renderScVal(data);
+        const summary = `event[${i}]: topics=[${topicStrs}] data=${dataStr}`;
+        texts.push(summary.slice(0, 300));
+      } catch (e) {
+        texts.push(`event[${i}]: decode error — ${String(e.message ?? e).slice(0, 100)}`);
+      }
+    }
+    if (events.length > 20) {
+      texts.push(`(${events.length - 20} more events omitted)`);
+    }
+  }
+
+  return { codes, texts };
+}
