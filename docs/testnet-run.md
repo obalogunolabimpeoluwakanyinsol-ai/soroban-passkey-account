@@ -165,13 +165,13 @@ recorded in `CHANGELOG.md` before the next attempt.
 
 The full terminal output of the successful run follows. Long base64 debug lines have been
 removed for readability; they were present in the original output and are preserved in
-`testnet/last-run.txt` (git-ignored).
+`testnet/last-run.txt` (git-ignored). The `FORBIDDEN_CONTRACT_IDS` guard list has been
+removed from the recorded command below on purpose — it contained contract IDs from other
+projects and earlier runs that do not belong in this repo. The run's own output line
+`Safety: FORBIDDEN_CONTRACT_IDS configured (11 entry/entries)` shows the guard was active.
 
 ```
-ℹ skipped 0
-ℹ todo 0
-ℹ duration_ms 1399.751102
-@obalogunolabimpeoluwakanyinsol-ai ➜ /workspaces/soroban-passkey-account/testnet (main) $ HARNESS_DEBUG_SIM=1 FORBIDDEN_CONTRACT_IDS=CAEWW3XEBPQB2QIOWFZS6A2FRJR4Y6E75BWJYUEQQITO7Q4BT5KPODNB,CDKAXWO4DF5V3PLW4NGMUTSG4PH66G6VULMX2F4JIHX2IFRLFPI7WMAD,CCSOYARHTTTE6I5WT27EHGQEHZZMNI6KNT6SCTWDYIK6TDJ3HA3RLYDW,CBIV5DVEAKHGS3KQMBJB6J4KPQIVOHKNFE2IDS7UADHWNBST466MKBWQ,CBKCMVFQZE7X6QA4VKAWE3IKBYUJBEBTTSGZY7BWQG3WFW52JC5UMZLQ,CAMFS53OQWTJREP5FTJHI2C7QFP24CU57R3MGTIYTLVMVNIIIC66D3VH,CASPY7BHTYBE77EELEPZRFMJJV3WN4B7SA4HWRL6YDOCDP72JCYH5VBX,CB3HSYHEVLFCFQJDJMBS52CH5S67FOBRTZTQT3O7JDHUF6CHQ72FNBM4,CDXYBKAOO26K2IUENI3QSRCJ2WMLEUMAAJFOLDTBHJPC2PV7ZWHVZTFT,CAGLTRPWKNFC6ZNE7KGYGIHDXI4CG4O456YU4ITNIX4SQTKZTCBRYLIJ,CD7Q7CBTZX2VJ2EZ3VOYEF5YUFSXWQQQGMWXC4JAKUPDL6DEW55KGWCG node run.mjs
+$ HARNESS_DEBUG_SIM=1 FORBIDDEN_CONTRACT_IDS=<list of contract IDs from other projects, not published> node run.mjs
 =================================================================
 soroban-passkey-account testnet harness
 Started: 2026-11-28T13:21:25.906Z

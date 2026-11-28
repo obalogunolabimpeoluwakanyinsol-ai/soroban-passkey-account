@@ -1075,3 +1075,81 @@ git diff main -- src/ testnet/run.mjs testnet/lib.mjs  # (empty — no source or
   transaction was submitted.
 - The entry headed `2026-12-02 — fix/changelog-and-ci-comment` was not edited; only this
   correction note records the real commit date (2026-11-28).
+
+---
+
+## 2026-11-28 — docs/remove-foreign-ids (Fix 4b: remove other projects' contract IDs from testnet-run.md)
+
+### Problem
+`docs/testnet-run.md` embedded the verbatim shell command that started the live run. That
+command contained `FORBIDDEN_CONTRACT_IDS=` followed by 11 contract IDs from other
+projects and earlier harness runs. Those IDs do not belong in this repository.
+
+### Contract-ID scan (all tracked files, pattern `C[A-Z2-7]{55}`)
+
+Distinct matches outside `test_snapshots/`:
+
+| File | ID | Classification |
+|---|---|---|
+| `README.md:16` | `CDEYIZKESX4E6NU35YE2RWMI3CAJ6RNHOAUJSELPANDNNDZPPCP7BVWV` | This repo's own contract — kept |
+| `docs/testnet-run.md:30,31,221,223,321,322` | same | This repo's own contract — kept |
+| `docs/testnet-run.md:174` | 11 foreign IDs (the guard list) | **Removed** |
+| `testnet/test/sim-auth.mjs:185,229` | `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4` | All-zeros Soroban test placeholder — kept |
+| `test_snapshots/` | `CAAAA...` variants | Soroban test-env contract addresses (sequential; not real network IDs) — kept |
+
+### Changes
+
+**`docs/testnet-run.md`**
+- Added one sentence above the terminal-output code block explaining that the
+  `FORBIDDEN_CONTRACT_IDS` guard list was removed from the recorded command on purpose,
+  and that `Safety: FORBIDDEN_CONTRACT_IDS configured (11 entry/entries)` in the run
+  output confirms the guard was active.
+- Replaced the shell-prompt line (`@obalogunolabimpeoluwakanyinsol-ai ➜ … $ HARNESS_DEBUG_SIM=1
+  FORBIDDEN_CONTRACT_IDS=<11 IDs> node run.mjs`) with the redacted form:
+  `$ HARNESS_DEBUG_SIM=1 FORBIDDEN_CONTRACT_IDS=<list of contract IDs from other projects, not published> node run.mjs`
+- Removed the three stray unit-test output lines (`ℹ skipped 0`, `ℹ todo 0`,
+  `ℹ duration_ms 1399.751102`) that preceded the harness command. The code block now
+  starts at the harness banner line of equal signs.
+- No other line in the embedded output was changed.
+
+**`testnet/test/no-foreign-ids.mjs` (new)**
+- Two tests run via `node --test`:
+  1. `no foreign contract IDs in README, SECURITY, CHANGELOG, docs/`: scans those files
+     for `C[A-Z2-7]{55}` and fails on any ID not in a small allow-list (this repo's own
+     contract and the all-zeros Soroban test placeholder, each explained in a comment).
+  2. `FORBIDDEN_CONTRACT_IDS guard list not embedded verbatim in docs`: fails if the
+     literal text `FORBIDDEN_CONTRACT_IDS=C` appears in any scanned file.
+- Demonstrated against commit `d48a404` (the original): 11 foreign IDs and
+  `FORBIDDEN_CONTRACT_IDS=C` present → both tests would fail.
+- Runs in the full `node --test test/*.mjs` suite with no network required.
+
+### Historical note
+Earlier commits on `main` (specifically `d48a404`, merged via PR #18) still contain the
+removed line in the git history. That is expected and correct — history is append-only.
+The IDs in that history are public test-network contract addresses; they carry no secret
+or private value.
+
+### Why
+The `FORBIDDEN_CONTRACT_IDS` list records which contracts were deployed in this run
+session so the harness can detect accidental re-use. It is a safety mechanism for the
+harness operator, not data that belongs in the repository. Publishing it here would
+associate other developers' test-network contracts with this project, which is incorrect.
+
+### Verification
+```
+cargo fmt --all -- --check         # exit 0
+cargo clippy --all-targets -- -D warnings  # exit 0
+cargo test --locked                # 69 passed; 0 failed
+bash scripts/check_claims.sh      # all test-backed claims verified
+cd testnet && node --test test/*.mjs  # 119 passed; 0 failed (2 new + 117 existing)
+node run.mjs --preflight           # all preflight checks passed
+git diff main -- src/ testnet/run.mjs testnet/lib.mjs  # (empty — no source or harness changes)
+```
+
+### Limits
+- Documentation only. `src/`, `testnet/run.mjs`, and `testnet/lib.mjs` are unchanged.
+- History on `main` still contains the removed IDs in commit `d48a404`; that is intentional
+  and cannot be changed without rewriting history.
+- The all-zeros Soroban test placeholder `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4`
+  appears in `testnet/test/sim-auth.mjs` and `test_snapshots/`; it is legitimate and is
+  on the allow-list with an explanatory comment.
