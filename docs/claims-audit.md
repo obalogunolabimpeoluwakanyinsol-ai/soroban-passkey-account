@@ -46,14 +46,23 @@ it, which test (if any) backs it up, and its current status.
 
 ## Part 2: Live evidence (not test-backed)
 
-These claims require on-chain execution to verify. None have been run yet. A later part
-of this work will fill them in.
+These claims require on-chain execution to verify.
 
-| # | Claim | Status |
-|---|---|---|
-| L1 | The contract deploys successfully on Stellar testnet via the constructor with real credential arguments | not yet run |
-| L2 | A real signed WebAuthn assertion is accepted on-chain (the host executes `secp256r1_verify` with a live P-256 key) | not yet run |
-| L3 | `__check_auth` writes the incremented counter to persistent storage on the real network (a state write inside `__check_auth` works on the real network — this is unverified) | not yet run |
-| L4 | A replayed assertion (same counter value) is rejected on-chain | not yet run |
-| L5 | An assertion with the wrong origin is rejected on-chain | not yet run |
-| L6 | The full guardian recovery flow executes correctly on testnet (initiate → approve → timelock → execute) | not yet run |
+**Status values for this table:**
+- `live-tested` — exercised in the 2026-11-28 testnet run recorded in `docs/testnet-run.md`. The run used software P-256 keys (not a real hardware authenticator) and rejection checks ran as simulations rather than committed transactions. It is a single run on the test network, not a mainnet deployment or audit result.
+- `not yet run` — no testnet run has exercised this claim.
+
+| # | Claim | Evidence | Status |
+|---|---|---|---|
+| L1 | The contract deploys successfully on Stellar testnet via the constructor with real credential arguments | Deploy tx [`050cbdb3…`](https://stellar.expert/explorer/testnet/tx/050cbdb3288cef55823d7b340edc1096d87fa60d38152c7c0c9b082dbdd051fd); constructor state verified in P1 | `live-tested` |
+| L2 | A real signed WebAuthn assertion is accepted on-chain (the host executes `secp256r1_verify` with a live P-256 key) | P2 tx [`ff0e5ed6…`](https://stellar.expert/explorer/testnet/tx/ff0e5ed68e0d7f08f15fe1c6f9f5d6c81b7c8be08272288bd01cd7ef036d725c) — `add_signer` accepted on-chain, credentials grew to 2, counter became 1. Signature is from a software-generated P-256 key, not a hardware authenticator. | `live-tested` |
+| L3 | `__check_auth` writes the incremented counter to persistent storage on the real network | After P2, counter read back as 1; counter value 2 accepted on-chain in P3 (tx [`0e4728be…`](https://stellar.expert/explorer/testnet/tx/0e4728be4caf710629b0cbf4fe09ae66cf4416f029dc54992237acc298e45a20)); re-using counter 1 was rejected (P3). The counter write inside `__check_auth` persisted across calls. | `live-tested` |
+| L4 | A replayed assertion (same counter value) is rejected on-chain | P3: replay of counter=1 rejected in simulation with `CounterNotIncreased` (#3); no transaction submitted. Simulation ran against the live network state. | `live-tested` |
+| L5 | An assertion with the wrong origin is rejected on-chain | P4: rejected in simulation with `OriginMismatch` (#4) against the live network; no transaction submitted. | `live-tested` |
+| L6 | The guardian recovery flow: guardian added; timelock set; recovery initiated; early execute rejected; timelock elapsed; execute succeeded | add\_guardian tx [`f2869818…`](https://stellar.expert/explorer/testnet/tx/f2869818ef217b80a3add3817779ce39148f9f7a7905ccc0824cf076c1d95d4f); set\_timelock tx [`50bb61cf…`](https://stellar.expert/explorer/testnet/tx/50bb61cf0f6125788b5e49382dd9a9c789ef2649d9d6d0b81b19c012090166e9); initiate tx [`6ad65f99…`](https://stellar.expert/explorer/testnet/tx/6ad65f99e2d0a1a4e7d2cc386b515ee51a304bfb1b4234e3c2e13f811358f102); early execute rejected in simulation with `TimelockNotElapsed` (#14); execute tx (after wait) [`59c49efc…`](https://stellar.expert/explorer/testnet/tx/59c49efc6e0cb4fcad822962b610c3aa952188764b29edba2e665bbeb7dc4491). The initiator's approval counted (threshold 1); a separate `approve_recovery` call was not made. Multi-guardian approval and threshold above 1 were not exercised on-chain. | `live-tested` |
+| L7 | A wrong key is rejected by the host's crypto check, and `AccountError::InvalidSignature` (#5) is never returned | P5: simulation rejected with `sceCrypto` trap from `verify_sig_ecdsa_secp256r1`; diagnostic events show `failed secp256r1 verification`; no contract error code present. The host traps before `__check_auth` can return a typed error. | `live-tested` |
+| L8 | A wrong challenge is rejected with `ChallengeMismatch` (#16) | P6: rejected in simulation against the live network; no transaction submitted. | `live-tested` |
+| L9 | A wrong WebAuthn type (`webauthn.create`) is rejected with `InvalidType` (#17) | P7: rejected in simulation against the live network; no transaction submitted. | `live-tested` |
+| L10 | An unknown credential ID is rejected with `CredentialNotFound` (#2) | P8: rejected in simulation against the live network; no transaction submitted. | `live-tested` |
+| L11 | A second registered credential can authorise `remove_signer` | P9: two on-chain `remove_signer` calls via credential 2 succeeded — txs [`40b83a57…`](https://stellar.expert/explorer/testnet/tx/40b83a572d9b75b3f171ae0800ea375524ee4f2292b23f5980833f2b3f15d99a) and [`41af9ed9…`](https://stellar.expert/explorer/testnet/tx/41af9ed9dc4a98f3cb2c58f853e8da2aec6e3e636bc34b7aeec1310ea0318a79); credential count dropped to 1. | `live-tested` |
+| L12 | `initiate_recovery` with an already-registered credential ID is rejected with `CredentialExists` (#18) | P11: rejected in simulation against the live network; no transaction submitted. | `live-tested` |

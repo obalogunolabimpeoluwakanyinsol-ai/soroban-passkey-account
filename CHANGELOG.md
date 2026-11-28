@@ -998,3 +998,80 @@ Live run (`node run.mjs`): requires testnet access; deferred to the owner.
 - SDK stays pinned at 13.3.0.
 - `docs/claims-audit.md` live-evidence rows remain `not yet run`.
 - Contract source (`src/`) is unchanged.
+
+---
+
+## 2026-11-28 — docs/testnet-evidence (Part 3g: Record the real testnet run)
+
+### Changes
+
+**`docs/testnet-run.md` (new file)**
+- Complete record of the 2026-11-28 testnet run: environment, contract and WASM details,
+  results table with transaction hashes and explorer links for every on-chain step,
+  one paragraph per check explaining what it proves, the full verbatim terminal output in
+  a code block, and a "Limits of this evidence" section.
+- Limits section states explicitly: single run on the test network; signatures are from
+  software P-256 keys, not a real browser passkey or hardware authenticator; rejection
+  checks ran as simulations rather than committed transactions; `AccountError::InvalidSignature`
+  is currently unreachable because the host traps first; the known implementation limits
+  (no `rpIdHash` check, byte-scanning JSON parser, zero-timelock accepted) still apply;
+  multi-guardian recovery was not exercised.
+- Note: the entry headed `2026-12-02 — fix/changelog-and-ci-comment` in this file has an
+  incorrect date in its heading. The git commit that added it is `295cd3d` (author date
+  2026-11-28 08:30:19 UTC). That entry has not been edited (append-only policy); this
+  note records the correction.
+
+**`README.md`**
+- Added a "Testnet evidence" section immediately after the not-audited notice. States the
+  2026-11-28 result (11/11 checks passed), links the contract explorer, links
+  `docs/testnet-run.md`, and points to the limits section.
+- Updated the "Not deployed on mainnet" known-limitation line. The old text said
+  "Real-network behaviour has not been verified." The contract has now run on the Stellar
+  test network; mainnet is still not deployed. New text says so without overclaiming.
+
+**`SECURITY.md`**
+- Updated the "Not audited" section opening. The old text said "Real-network behaviour is
+  not yet verified." Updated to say testnet behaviour has been exercised (with link) and
+  mainnet is not deployed.
+- Updated the "Not deployed on mainnet" known-limitation line to match README.
+
+**`docs/claims-audit.md`**
+- Rewrote Part 2 preamble. Removed "None have been run yet. A later part of this work will
+  fill them in."
+- Added `live-tested` status definition above the Part 2 table.
+- Updated L1–L6 from `not yet run` to `live-tested` with transaction hash evidence for
+  each row.
+- Rewrote L6 to describe what actually ran (initiate, early execute rejected in simulation,
+  timelock wait, execute on-chain); states that `approve_recovery` was not called separately
+  and that multi-guardian approval and threshold above 1 were not exercised on-chain.
+- Added L7–L12: wrong key (host crypto trap), wrong challenge, wrong type, unknown
+  credential, `remove_signer` via second credential, duplicate-credential recovery rejection.
+
+**`docs/testnet.md`**
+- Added a short "Result" note after each of the three "deferred to the owner" lines in the
+  Findings sections, pointing to `docs/testnet-run.md` and stating the full run passed on
+  2026-11-28. The earlier findings text is unchanged.
+
+### Why
+The harness ran to completion on 2026-11-28 with all 11 checks passing. The result needs
+to be recorded honestly in the repo, with the limits stated, so that the claims audit and
+the documentation reflect actual evidence rather than "not yet run".
+
+### Verification
+```
+cargo fmt --all -- --check         # exit 0
+cargo clippy --all-targets -- -D warnings  # exit 0 (69 Rust tests)
+cargo test --locked                # 69 passed; 0 failed
+bash scripts/check_claims.sh      # all test-backed claims verified
+cd testnet && node --test test/*.mjs  # 117 passed; 0 failed
+node run.mjs --preflight           # all preflight checks passed
+git diff main -- src/ testnet/run.mjs testnet/lib.mjs  # (empty — no source or harness changes)
+```
+
+### Limits
+- Documentation only. No change to `src/`, `testnet/run.mjs`, or `testnet/lib.mjs`.
+- The run was on the Stellar test network, not mainnet.
+- Rejection checks (P3–P8, P10 early execute, P11) ran as simulations; no failing
+  transaction was submitted.
+- The entry headed `2026-12-02 — fix/changelog-and-ci-comment` was not edited; only this
+  correction note records the real commit date (2026-11-28).

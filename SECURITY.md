@@ -3,8 +3,9 @@
 ## Not audited
 
 This contract has not been professionally audited. It has not been deployed on mainnet.
-Real-network behaviour is not yet verified. See `docs/claims-audit.md` for the full
-list of claims and their verification status.
+Real-network behaviour on the Stellar test network has been exercised (see
+`docs/testnet-run.md`); mainnet behaviour is not verified. See `docs/claims-audit.md` for
+the full list of claims and their verification status.
 
 ## Supported versions
 
@@ -68,8 +69,8 @@ verified against the contract code. See `docs/claims-audit.md` for the backing t
 - **Not professionally audited.** This contract has not been reviewed by an independent
   security firm.
 
-- **Not deployed on mainnet.** Real-network behaviour is not verified. See
-  `docs/claims-audit.md` Part 2 for the specific live-evidence gaps.
+- **Not deployed on mainnet.** The contract has been run on the Stellar test network
+  (see `docs/testnet-run.md`) but not on mainnet.
 
 ## Scope
 

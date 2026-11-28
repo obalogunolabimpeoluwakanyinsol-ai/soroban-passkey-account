@@ -8,6 +8,21 @@ Built for the Stellar network using Soroban's native secp256r1 (P-256) host func
 
 ---
 
+## Testnet evidence
+
+On 2026-11-28 the harness ran to completion against the Stellar test network: 11 of 11
+checks passed (`RESULT: ALL CHECKS PASSED`).
+
+- Contract deployed: [`CDEYIZKESX4E6NU35YE2RWMI3CAJ6RNHOAUJSELPANDNNDZPPCP7BVWV`](https://stellar.expert/explorer/testnet/contract/CDEYIZKESX4E6NU35YE2RWMI3CAJ6RNHOAUJSELPANDNNDZPPCP7BVWV)
+- Full run record, transaction hashes, and terminal output: [`docs/testnet-run.md`](docs/testnet-run.md)
+
+The run used software P-256 keys (not a real browser passkey or hardware authenticator),
+rejection checks ran as simulations rather than committed transactions, and the contract
+has not been audited. See the [Limits of this evidence](docs/testnet-run.md#limits-of-this-evidence)
+section for the full list.
+
+---
+
 ## Why this matters
 
 Seed phrases are the single biggest UX and security failure point in crypto wallets — they're confusing to create, easy to lose, and dangerous to store. This contract replaces them with Face ID, fingerprint, or a hardware key: authentication people already know how to use, backed by hardware that never exposes the private key.
@@ -230,8 +245,8 @@ or known gaps, not necessarily bugs. See also `SECURITY.md`.
 - **Not professionally audited.** This contract has not been reviewed by an independent
   security firm.
 
-- **Not deployed on mainnet.** Real-network behaviour has not been verified. All tests run
-  in Soroban's test environment using the host's mock implementation.
+- **Not deployed on mainnet.** The contract has been run on the Stellar test network
+  (see [docs/testnet-run.md](docs/testnet-run.md)) but not on mainnet.
 
 ---
 
