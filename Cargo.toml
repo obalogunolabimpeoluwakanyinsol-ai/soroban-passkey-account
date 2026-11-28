@@ -18,6 +18,14 @@ soroban-sdk = { version = "22.0.11", features = ["testutils", "alloc"] }
 # 2026-08-03) but was only released on the 27.x line, not backported to 22.x.
 # This pin reproduces the same constraint fix locally.  2026-09-25.
 ed25519-dalek = { version = ">=2.0.0, <3.0.0", features = ["rand_core"] }
+# p256 0.13.2 is already pulled in by soroban-env-host; enabling the `ecdsa`
+# feature here adds SigningKey / sign_prehash support needed for real-signature
+# tests. sha2 0.10 is likewise already in the dependency graph (same host
+# dep).  Both are dev-only: they are not compiled into the WASM artifact.
+# 2026-11-28.
+p256 = { version = "0.13.2", features = ["ecdsa"] }
+sha2 = { version = "0.10", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [profile.release]
 opt-level = "z"
