@@ -1153,3 +1153,48 @@ git diff main -- src/ testnet/run.mjs testnet/lib.mjs  # (empty — no source or
 - The all-zeros Soroban test placeholder `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4`
   appears in `testnet/test/sim-auth.mjs` and `test_snapshots/`; it is legitimate and is
   on the allow-list with an explanatory comment.
+
+---
+
+## 2026-11-28 — fix/guard-test-precision (Fix 4c: guard test false-positive on changelog prose)
+
+### Problem
+`testnet/test/no-foreign-ids.mjs` contained a second check using the pattern
+`/FORBIDDEN_CONTRACT_IDS=C/g`. This matched the literal prose in `CHANGELOG.md` that
+*names* the variable (e.g. "if `FORBIDDEN_CONTRACT_IDS=C` appears in any scanned file"),
+causing the test to fail on `main` with `118 passed, 1 failed`. The test passed locally
+only because the changelog entry was written after the test run.
+
+### Root cause
+The pattern `FORBIDDEN_CONTRACT_IDS=C` is too broad: it matches any occurrence of the
+variable name followed by the letter C, including changelog prose and comments that
+explain the check. The intent was to catch a guard list that starts with a real contract
+ID, not to forbid the variable's name appearing in text.
+
+### Changes
+
+**`testnet/test/no-foreign-ids.mjs`**
+- Renamed the second regex from `FORBIDDEN_CMD_RE` to `EMBEDDED_GUARD_LIST_RE`.
+- Changed the pattern from `/FORBIDDEN_CONTRACT_IDS=C/g` to
+  `/FORBIDDEN_CONTRACT_IDS=C[A-Z2-7]{55}/g`. This matches only when the equals sign is
+  immediately followed by a full contract-ID-shaped string (C + 55 base-32 uppercase
+  chars). Prose like `FORBIDDEN_CONTRACT_IDS=<placeholder>` or backtick-quoted names in
+  changelog text do not match because `<`, lower-case letters, and other non-base-32
+  characters cannot satisfy `[A-Z2-7]{55}`.
+- Updated the module-level comment, the inline comment on the regex, and the failure
+  message to describe the new, narrower intent.
+- Added two inline regex unit tests (no files required):
+  1. The placeholder form `FORBIDDEN_CONTRACT_IDS=<list of contract IDs from other
+     projects, not published>` must NOT match `EMBEDDED_GUARD_LIST_RE`. Passes.
+  2. `FORBIDDEN_CONTRACT_IDS=` followed by a syntactically valid contract-ID-shaped
+     string (built as `'C' + 'A'.repeat(54) + 'B'` to avoid writing a real ID in
+     source) MUST match. Passes.
+
+### Verification
+
+All four tests in `no-foreign-ids.mjs` pass. The only contract-ID-shaped strings found
+in scanned files are this repo's own contract
+`CDEYIZKESX4E6NU35YE2RWMI3CAJ6RNHOAUJSELPANDNNDZPPCP7BVWV` and the all-zeros Soroban
+test-placeholder `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4` (in
+`testnet/test/sim-auth.mjs`, outside the scanned set).
+
