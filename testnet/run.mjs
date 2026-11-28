@@ -40,6 +40,8 @@ import {
   buildWebAuthnAssertionScVal,
   getSimAuth,
   withSimAuth,
+  extractContractErrorCodes,
+  AUTH_ERROR_NAMES,
 } from './lib.mjs';
 
 // ---------------------------------------------------------------------------
@@ -69,6 +71,116 @@ const EXPIRY_MARGIN = 100; // ledgers
 // Polling
 const POLL_INTERVAL_MS = 3_000;
 const POLL_DEADLINE_MS = 120_000;
+
+// Debug switch: when HARNESS_DEBUG_SIM=1, print the raw simulation error
+// string and the base64 of each diagnostic event for every rejection check.
+// Off by default.  Does NOT change pass/fail logic — pure observability.
+const HARNESS_DEBUG_SIM = process.env.HARNESS_DEBUG_SIM === '1';
+
+// ---------------------------------------------------------------------------
+// Rejection matching: decide pass/fail from the codes the simulation reports.
+//
+// When __check_auth returns a contract error the host wraps it in a generic
+// Error(Auth, InvalidAction) at the top level; the real contract code appears
+// only in the diagnostic events.  extractContractErrorCodes collects codes
+// from both sim.error text and sim.events.
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a human-readable name list from numeric codes.
+ * @param {number[]} codes
+ * @returns {string}  e.g. "#3 (CounterNotIncreased), #5 (InvalidSignature)"
+ */
+function describeCodes(codes) {
+  if (!codes || codes.length === 0) return '(none found)';
+  return codes.map((c) => `#${c} (${AUTH_ERROR_NAMES.get(c) ?? 'unknown'})`).join(', ');
+}
+
+/**
+ * Log the raw simulation error and base64 of every diagnostic event when
+ * HARNESS_DEBUG_SIM=1.  Pure observability; never changes outcomes.
+ *
+ * @param {string} label  check label, e.g. "P4 add_signer"
+ * @param {object} sim    the failed (parsed) simulation response
+ */
+function debugDumpSim(label, sim) {
+  if (!HARNESS_DEBUG_SIM) return;
+  log(`    [HARNESS_DEBUG_SIM] ${label}: raw sim.error: ${sim?.error ?? '(none)'}`);
+  if (Array.isArray(sim?.events)) {
+    if (sim.events.length === 0) {
+      log(`    [HARNESS_DEBUG_SIM] ${label}: no diagnostic events`);
+    }
+    for (let i = 0; i < sim.events.length; i++) {
+      try {
+        const b64 = Buffer.from(sim.events[i].toXDR('base64')).toString('utf8');
+        log(`    [HARNESS_DEBUG_SIM] ${label}: event[${i}] xdr(b64): ${b64}`);
+      } catch (e) {
+        log(`    [HARNESS_DEBUG_SIM] ${label}: event[${i}] (undecodable: ${String(e.message ?? e)})`);
+      }
+    }
+  } else {
+    log(`    [HARNESS_DEBUG_SIM] ${label}: sim.events is not an array`);
+  }
+}
+
+/**
+ * Shared rejection verdict.
+ *
+ * Rules:
+ *   - The expected contract code MUST appear in extractContractErrorCodes(sim).codes.
+ *   - A rejection with NO contract code found (e.g. bare
+ *     "HostError: Error(Auth, InvalidAction)") is a FAIL, not a pass.
+ *   - A rejection with a different contract code is a FAIL; the message
+ *     names both codes.
+ *
+ * @param {object} sim  the failed (parsed) simulation response
+ * @param {number} expectedCode  the AccountError code the check expects
+ * @param {string} label  check label, for messages
+ * @returns {{ ok: boolean, message: string, codes: number[], texts: string[] }}
+ */
+function judgeRejection(sim, expectedCode, label) {
+  const { codes, texts } = extractContractErrorCodes(sim);
+  const expectedName = AUTH_ERROR_NAMES.get(expectedCode) ?? `#${expectedCode}`;
+
+  const evidence = [
+    `expected ${expectedName} (#${expectedCode})`,
+    `found ${describeCodes(codes)}`,
+  ].join('; ');
+
+  const eventSummary = texts.length > 0 ? texts.join(' | ') : '(no diagnostic events)';
+
+  if (codes.length === 0) {
+    return {
+      ok: false,
+      message:
+        `${label}: rejected but no contract error code found — cannot confirm ` +
+        `${expectedName} (#${expectedCode}). This usually means the host ` +
+        `reported a generic auth error (e.g. Error(Auth, InvalidAction)) and ` +
+        `the contract error appeared only in diagnostic events, or the ` +
+        `signature failed at the host crypto layer before __check_auth ` +
+        `returned a typed error. ` +
+        `top-level error: "${String(sim?.error ?? '').slice(0, 200)}". ` +
+        `diagnostic events: ${eventSummary}`,
+      codes,
+      texts,
+    };
+  }
+
+  if (!codes.includes(expectedCode)) {
+    return {
+      ok: false,
+      message:
+        `${label}: rejected with a different contract error than expected. ` +
+        `${evidence}. ` +
+        `top-level error: "${String(sim?.error ?? '').slice(0, 200)}". ` +
+        `diagnostic events: ${eventSummary}`,
+      codes,
+      texts,
+    };
+  }
+
+  return { ok: true, message: evidence, codes, texts };
+}
 
 // ---------------------------------------------------------------------------
 // Output tee: write to stdout AND last-run.txt
@@ -666,8 +778,11 @@ async function callWithPasskeyAuth({
 // ---------------------------------------------------------------------------
 
 /**
- * Simulate a passkey-authorised call and expect a specific error code.
- * Returns { passed: true } if the simulation fails with the expected error.
+ * Simulate a passkey-authorised call and expect a specific contract error code.
+ *
+ * The expected contract code MUST appear in extractContractErrorCodes(sim).codes.
+ * A generic "Error(Auth, InvalidAction)" with no contract code is a failure, not a pass.
+ * Returns { passed: true } if and only if the expected code is confirmed.
  */
 async function expectSimulationError({
   server,
@@ -680,7 +795,6 @@ async function expectSimulationError({
   counter,
   label,
   expectedErrorCode,
-  expectedErrorName,
 }) {
   let account;
   try {
@@ -709,20 +823,13 @@ async function expectSimulationError({
   if (SorobanRpc.Api.isSimulationError(sim1)) {
     // The error came from the top-level contract function, not from __check_auth.
     // This is fine for some rejection checks (e.g., CredentialExists in initiate_recovery).
-    const errStr = sim1.error ?? '';
-    const matched =
-      (expectedErrorCode !== undefined &&
-        errStr.includes(`Error(Contract, #${expectedErrorCode})`)) ||
-      (expectedErrorName !== undefined && errStr.includes(expectedErrorName)) ||
-      (expectedErrorCode === undefined && expectedErrorName === undefined);
-
-    if (matched) {
-      log(`    ${label}: rejected in simulation (no transaction) — ${errStr.slice(0, 200)}`);
-      return { passed: true, errorText: errStr };
+    debugDumpSim(label, sim1);
+    const verdict = judgeRejection(sim1, expectedErrorCode, label);
+    if (verdict.ok) {
+      log(`    ${label}: rejected at simulation top-level — ${verdict.message}`);
+      return { passed: true, codes: verdict.codes, texts: verdict.texts };
     }
-    throw new Error(
-      `${label}: simulation failed with unexpected error: ${errStr.slice(0, 400)}`,
-    );
+    throw new Error(`${label}: simulation failed but code not confirmed: ${verdict.message}`);
   }
 
   // If we got auth entries, sign them (possibly with the wrong key/data) and re-simulate.
@@ -775,27 +882,18 @@ async function expectSimulationError({
 
   if (!SorobanRpc.Api.isSimulationError(sim2)) {
     throw new Error(
-      `${label}: expected simulation rejection but got SUCCESS. ` +
-        `expectedErrorCode=${expectedErrorCode} expectedErrorName=${expectedErrorName}`,
+      `${label}: expected simulation rejection (${AUTH_ERROR_NAMES.get(expectedErrorCode) ?? `#${expectedErrorCode}`}) but got SUCCESS.`,
     );
   }
 
-  const errStr = sim2.error ?? '';
-  const matched =
-    (expectedErrorCode !== undefined &&
-      errStr.includes(`Error(Contract, #${expectedErrorCode})`)) ||
-    (expectedErrorName !== undefined && errStr.includes(expectedErrorName)) ||
-    (expectedErrorCode === undefined && expectedErrorName === undefined);
-
-  if (!matched) {
-    throw new Error(
-      `${label}: simulation rejected but with unexpected error: ${errStr.slice(0, 400)}. ` +
-        `Expected code #${expectedErrorCode} or name ${expectedErrorName}`,
-    );
+  debugDumpSim(label, sim2);
+  const verdict = judgeRejection(sim2, expectedErrorCode, label);
+  if (!verdict.ok) {
+    throw new Error(verdict.message);
   }
 
-  log(`    ${label}: rejected in simulation (no transaction) — ${errStr.slice(0, 200)}`);
-  return { passed: true, errorText: errStr };
+  log(`    ${label}: rejected in simulation (no transaction) — ${verdict.message}`);
+  return { passed: true, codes: verdict.codes, texts: verdict.texts };
 }
 
 // ---------------------------------------------------------------------------
@@ -915,20 +1013,18 @@ async function expectGuardianSimulationError({
 
   if (!SorobanRpc.Api.isSimulationError(sim)) {
     throw new Error(
-      `${label}: expected simulation rejection (error #${expectedErrorCode}) but got SUCCESS`,
+      `${label}: expected simulation rejection (${AUTH_ERROR_NAMES.get(expectedErrorCode) ?? `#${expectedErrorCode}`}) but got SUCCESS`,
     );
   }
 
-  const errStr = sim.error ?? '';
-  if (!errStr.includes(`Error(Contract, #${expectedErrorCode})`)) {
-    throw new Error(
-      `${label}: simulation rejected with unexpected error: ${errStr.slice(0, 400)}. ` +
-        `Expected Error(Contract, #${expectedErrorCode})`,
-    );
+  debugDumpSim(label, sim);
+  const verdict = judgeRejection(sim, expectedErrorCode, label);
+  if (!verdict.ok) {
+    throw new Error(verdict.message);
   }
 
-  log(`    ${label}: rejected in simulation (no transaction) — ${errStr.slice(0, 200)}`);
-  return { passed: true, errorText: errStr };
+  log(`    ${label}: rejected in simulation (no transaction) — ${verdict.message}`);
+  return { passed: true, codes: verdict.codes, texts: verdict.texts };
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,11 +1303,15 @@ async function main() {
   // P3: Counter replay rejected; counter 2 accepted
   // -----------------------------------------------------------------------
   log('\n--- P3: Counter replay (counter=1 again) rejected; counter=2 accepted ---');
+  // Tracks whether the counter=2 step (which registers credId3) completed.
+  // P9 depends on credId3 being registered: it removes credId1 AND credId3.
+  let p3CredId3Registered = false;
   if (!p2Passed) {
     skip('P3', 'P2 did not pass — cannot test counter replay');
   } else {
     try {
       // First: attempt replay with counter=1 (must reject: CounterNotIncreased = #3)
+      // Confirmed by check_auth_counter_replay... tests in src/test.rs.
       await expectSimulationError({
         server,
         payerKeypair,
@@ -1223,10 +1323,13 @@ async function main() {
         counter: 1, // replay — same as last used
         label: 'P3 replay counter=1',
         expectedErrorCode: 3, // CounterNotIncreased
-        expectedErrorName: 'CounterNotIncreased',
       });
 
-      // Second: counter=2 must be accepted; use the pre-defined credId3 so P9 can clean it up.
+      // Second: counter=2 must be accepted.
+      // NOTE: this step registers credId3 — P9 depends on it (P9 removes
+      // credId1 and credId3, leaving only credId2). If this step fails,
+      // P9 must be SKIPPED, not run (it would hit WasmVm/InvalidAction on
+      // an unregistered credential).
       const { txHash } = await callWithPasskeyAuth({
         server,
         payerKeypair,
@@ -1238,6 +1341,7 @@ async function main() {
         counter: 2,
         label: 'P3 counter=2',
       });
+      p3CredId3Registered = true; // credId3 is now on-chain; P9 can clean it up
 
       const counter2 = await readCall({
         server, payerKeypair, contractId, spec,
@@ -1377,11 +1481,13 @@ async function main() {
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
         fail('P4', 'expected rejection for wrong origin but simulation SUCCEEDED');
       } else {
-        const errStr = sim2.error ?? '';
-        if (errStr.includes('Error(Contract, #4)') || errStr.includes('OriginMismatch')) {
+        // Expected: OriginMismatch = #4 (confirmed by check_auth_wrong_origin_rejected in src/test.rs)
+        debugDumpSim('P4', sim2);
+        const verdict = judgeRejection(sim2, 4, 'P4');
+        if (verdict.ok) {
           pass('P4', `OriginMismatch (#4) — rejected in simulation (no transaction)`);
         } else {
-          fail('P4', `unexpected error: ${errStr.slice(0, 300)}`);
+          fail('P4', verdict.message);
         }
       }
     } catch (e) {
@@ -1460,10 +1566,24 @@ async function main() {
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
         fail('P5', 'expected rejection for wrong key but simulation SUCCEEDED');
       } else {
-        const errStr = sim2.error ?? '';
-        // The host returns a host-level crypto error, not a contract error code.
-        // Report the exact text observed.
-        pass('P5', `wrong-key rejected in simulation (no transaction) — observed: "${errStr.slice(0, 150)}"`);
+        // Expected: InvalidSignature = #5.
+        //
+        // NOTE: src/lib.rs calls env.crypto().secp256r1_verify() which panics
+        // on failure rather than returning AccountError::InvalidSignature — the
+        // Rust test check_auth_wrong_key_rejected asserts only is_err(), not a
+        // specific code.  The host-level panic surfaces as Error(Auth,
+        // InvalidAction) with no contract code in the top-level error string.
+        // The real code may appear in diagnostic events, or may not appear at
+        // all because the host aborted before __check_auth returned a typed
+        // error.  This check expects code #5; if the host does not emit it,
+        // the check will FAIL and the next run will confirm the host behaviour.
+        debugDumpSim('P5', sim2);
+        const verdict = judgeRejection(sim2, 5, 'P5');
+        if (verdict.ok) {
+          pass('P5', `InvalidSignature (#5) — rejected in simulation (no transaction)`);
+        } else {
+          fail('P5', verdict.message);
+        }
       }
     } catch (e) {
       fail('P5', `exception: ${e.message}`);
@@ -1556,11 +1676,13 @@ async function main() {
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
         fail('P6', 'expected ChallengeMismatch but simulation SUCCEEDED');
       } else {
-        const errStr = sim2.error ?? '';
-        if (errStr.includes('Error(Contract, #16)') || errStr.includes('ChallengeMismatch')) {
+        // Expected: ChallengeMismatch = #16 (confirmed by check_auth_wrong_challenge_rejected in src/test.rs)
+        debugDumpSim('P6', sim2);
+        const verdict = judgeRejection(sim2, 16, 'P6');
+        if (verdict.ok) {
           pass('P6', `ChallengeMismatch (#16) — rejected in simulation (no transaction)`);
         } else {
-          fail('P6', `unexpected error: ${errStr.slice(0, 300)}`);
+          fail('P6', verdict.message);
         }
       }
     } catch (e) {
@@ -1653,11 +1775,13 @@ async function main() {
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
         fail('P7', 'expected InvalidType but simulation SUCCEEDED');
       } else {
-        const errStr = sim2.error ?? '';
-        if (errStr.includes('Error(Contract, #17)') || errStr.includes('InvalidType')) {
+        // Expected: InvalidType = #17 (confirmed by check_auth_wrong_type_rejected in src/test.rs)
+        debugDumpSim('P7', sim2);
+        const verdict = judgeRejection(sim2, 17, 'P7');
+        if (verdict.ok) {
           pass('P7', `InvalidType (#17) — rejected in simulation (no transaction)`);
         } else {
-          fail('P7', `unexpected error: ${errStr.slice(0, 300)}`);
+          fail('P7', verdict.message);
         }
       }
     } catch (e) {
@@ -1728,11 +1852,13 @@ async function main() {
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
         fail('P8', 'expected CredentialNotFound but simulation SUCCEEDED');
       } else {
-        const errStr = sim2.error ?? '';
-        if (errStr.includes('Error(Contract, #2)') || errStr.includes('CredentialNotFound')) {
+        // Expected: CredentialNotFound = #2 (confirmed by check_auth_unknown_credential_rejected in src/test.rs)
+        debugDumpSim('P8', sim2);
+        const verdict = judgeRejection(sim2, 2, 'P8');
+        if (verdict.ok) {
           pass('P8', `CredentialNotFound (#2) — rejected in simulation (no transaction)`);
         } else {
-          fail('P8', `unexpected error: ${errStr.slice(0, 300)}`);
+          fail('P8', verdict.message);
         }
       }
     } catch (e) {
@@ -1747,6 +1873,12 @@ async function main() {
   let p9Passed = false;
   if (!p2Passed) {
     skip('P9', 'P2 did not pass — credId2 not registered');
+  } else if (!p3CredId3Registered) {
+    // Knock-on guard: P3's counter=2 step registers credId3; without it,
+    // remove_signer(credId3) would fail with a confusing WasmVm/InvalidAction
+    // error (unregistered credential), and the account could be left with no
+    // signers.  P9 depends on P3 having registered credId3.
+    skip('P9', 'P3 did not register credId3 — cannot remove it');
   } else {
     try {
       // After P2: list = [credId1, credId2]
