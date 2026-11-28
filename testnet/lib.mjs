@@ -323,3 +323,53 @@ export function buildWebAuthnAssertionScVal({
   ];
   return xdr.ScVal.scvMap(entries);
 }
+
+// ---------------------------------------------------------------------------
+// Simulation auth helpers
+//
+// In @stellar/stellar-sdk 13.3.0 a parsed successful simulation result
+// (returned by server.simulateTransaction) keeps authorization entries at
+// sim.result.auth  (type SimulateHostFunctionResult.auth, api.d.ts:226),
+// NOT at a top-level sim.auth property.  assembleTransaction also reads from
+// success.result.auth  (transaction.js:49).  Using sim.auth directly gives
+// undefined and causes "simulation returned no auth entries".
+// ---------------------------------------------------------------------------
+
+/**
+ * Return the array of Soroban authorization entries from a parsed successful
+ * simulation result.
+ *
+ * Always reads from `sim.result.auth` — never from a top-level `sim.auth`.
+ * Returns an empty array when `sim.result` is absent or when `auth` is absent
+ * inside it, so callers can distinguish "no entries" from an error.
+ *
+ * @param {object} sim  parsed SimulateTransactionSuccessResponse
+ * @returns {xdr.SorobanAuthorizationEntry[]}
+ */
+export function getSimAuth(sim) {
+  return sim?.result?.auth ?? [];
+}
+
+/**
+ * Return a copy of `sim` where `result.auth` has been replaced by `entries`.
+ *
+ * Every other field of `sim` and of `sim.result` (including `retval`) is
+ * preserved unchanged.  The original object is not mutated.
+ *
+ * assembleTransaction reads `success.result.auth` (transaction.js:49), so
+ * this is the only correct way to inject signed auth entries into a
+ * simulation object before passing it to assembleTransaction.
+ *
+ * @param {object} sim      parsed SimulateTransactionSuccessResponse
+ * @param {xdr.SorobanAuthorizationEntry[]} entries  signed entries to inject
+ * @returns {object}  shallow-copied sim with result.auth replaced
+ */
+export function withSimAuth(sim, entries) {
+  return {
+    ...sim,
+    result: {
+      ...sim.result,
+      auth: entries,
+    },
+  };
+}

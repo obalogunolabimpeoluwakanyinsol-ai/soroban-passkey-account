@@ -38,6 +38,8 @@ import {
   uncompressedPublicKey,
   generateP256KeyPair,
   buildWebAuthnAssertionScVal,
+  getSimAuth,
+  withSimAuth,
 } from './lib.mjs';
 
 // ---------------------------------------------------------------------------
@@ -588,14 +590,20 @@ async function callWithPasskeyAuth({
   if (SorobanRpc.Api.isSimulationError(sim1)) {
     throw new Error(`${label} simulation error: ${sim1.error}`);
   }
-  if (!sim1.auth || sim1.auth.length === 0) {
-    throw new Error(`${label}: simulation returned no auth entries`);
+  const authEntries = getSimAuth(sim1);
+  if (authEntries.length === 0) {
+    // SDK 13.3.0: parsed success sims keep auth at sim.result.auth.
+    throw new Error(
+      `${label}: simulation returned no auth entries for method "${method}". ` +
+        `sim.result present: ${sim1.result !== undefined}. ` +
+        `(SDK 13.3.0 keeps the entries at sim.result.auth; a missing ` +
+        `sim.result means the simulation produced no invocation result.)`,
+    );
   }
 
   const latestLedger = sim1.latestLedger;
 
   // Step 2: sign the contract auth entry with the passkey
-  const authEntries = sim1.auth;
   const signedEntries = [];
   for (const entry of authEntries) {
     if (
@@ -639,10 +647,7 @@ async function callWithPasskeyAuth({
     .build();
 
   // Clone original tx soroban data and inject signed auth
-  const sim2Input = SorobanRpc.assembleTransaction(tx2, {
-    ...sim1,
-    auth: signedEntries,
-  }).build();
+  const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
 
   // Step 4: final simulate in enforcing mode (verify the auth works before submitting)
   const sim2 = await server.simulateTransaction(sim2Input);
@@ -721,12 +726,15 @@ async function expectSimulationError({
   }
 
   // If we got auth entries, sign them (possibly with the wrong key/data) and re-simulate.
-  if (!sim1.auth || sim1.auth.length === 0) {
-    throw new Error(`${label}: simulation returned no auth entries — cannot test rejection`);
+  const authEntries = getSimAuth(sim1);
+  if (authEntries.length === 0) {
+    throw new Error(
+      `${label}: simulation returned no auth entries — cannot test rejection. ` +
+        `Method: "${method}". sim.result present: ${sim1.result !== undefined}.`,
+    );
   }
 
   const latestLedger = sim1.latestLedger;
-  const authEntries = sim1.auth;
   const signedEntries = [];
 
   for (const entry of authEntries) {
@@ -761,10 +769,7 @@ async function expectSimulationError({
     .setTimeout(300)
     .build();
 
-  const sim2Input = SorobanRpc.assembleTransaction(tx2, {
-    ...sim1,
-    auth: signedEntries,
-  }).build();
+  const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
 
   const sim2 = await server.simulateTransaction(sim2Input);
 
@@ -1034,7 +1039,6 @@ async function main() {
   // -------------------------------------------------------------------------
   log('\n=== WASM UPLOAD ===');
   const wasmHash = await uploadWasm(server, payerKeypair);
-  log(`  WASM hash: ${wasmHash}`);
   log(`  WASM explorer: ${EXPLORER_BASE}/contract?filter=wasm&hash=${wasmHash}`);
 
   // -------------------------------------------------------------------------
@@ -1337,8 +1341,15 @@ async function main() {
       }
 
       const latestLedger = sim1.latestLedger;
+      const p4AuthEntries = getSimAuth(sim1);
+      if (p4AuthEntries.length === 0) {
+        throw new Error(
+          'P4: simulation returned no auth entries for method "add_signer". ' +
+            `sim.result present: ${sim1.result !== undefined}.`,
+        );
+      }
       const signedEntries = [];
-      for (const entry of sim1.auth) {
+      for (const entry of p4AuthEntries) {
         if (
           entry.credentials().switch().name === 'sorobanCredentialsAddress' &&
           entry.credentials().address().address().switch().name === 'scAddressTypeContract'
@@ -1360,10 +1371,7 @@ async function main() {
         .setTimeout(300)
         .build();
 
-      const sim2Input = SorobanRpc.assembleTransaction(tx2, {
-        ...sim1,
-        auth: signedEntries,
-      }).build();
+      const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
 
       const sim2 = await server.simulateTransaction(sim2Input);
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
@@ -1411,8 +1419,15 @@ async function main() {
         throw new Error(`P5: unexpected simulation error before signing: ${sim1.error?.slice(0, 300)}`);
       }
 
+      const p5AuthEntries = getSimAuth(sim1);
+      if (p5AuthEntries.length === 0) {
+        throw new Error(
+          'P5: simulation returned no auth entries for method "add_signer". ' +
+            `sim.result present: ${sim1.result !== undefined}.`,
+        );
+      }
       const signedEntries = [];
-      for (const entry of sim1.auth) {
+      for (const entry of p5AuthEntries) {
         if (
           entry.credentials().switch().name === 'sorobanCredentialsAddress' &&
           entry.credentials().address().address().switch().name === 'scAddressTypeContract'
@@ -1439,9 +1454,7 @@ async function main() {
         .setTimeout(300)
         .build();
 
-      const sim2Input = SorobanRpc.assembleTransaction(tx2, {
-        ...sim1, auth: signedEntries,
-      }).build();
+      const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
 
       const sim2 = await server.simulateTransaction(sim2Input);
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
@@ -1511,8 +1524,15 @@ async function main() {
         throw new Error(`P6: sim error before signing: ${sim1.error?.slice(0, 300)}`);
       }
 
+      const p6AuthEntries = getSimAuth(sim1);
+      if (p6AuthEntries.length === 0) {
+        throw new Error(
+          'P6: simulation returned no auth entries for method "add_signer". ' +
+            `sim.result present: ${sim1.result !== undefined}.`,
+        );
+      }
       const signedEntries = [];
-      for (const entry of sim1.auth) {
+      for (const entry of p6AuthEntries) {
         if (
           entry.credentials().switch().name === 'sorobanCredentialsAddress' &&
           entry.credentials().address().address().switch().name === 'scAddressTypeContract'
@@ -1530,7 +1550,7 @@ async function main() {
         }))
         .setTimeout(300).build();
 
-      const sim2Input = SorobanRpc.assembleTransaction(tx2, { ...sim1, auth: signedEntries }).build();
+      const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
       const sim2 = await server.simulateTransaction(sim2Input);
 
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
@@ -1601,8 +1621,15 @@ async function main() {
         throw new Error(`P7: sim error before signing: ${sim1.error?.slice(0, 300)}`);
       }
 
+      const p7AuthEntries = getSimAuth(sim1);
+      if (p7AuthEntries.length === 0) {
+        throw new Error(
+          'P7: simulation returned no auth entries for method "add_signer". ' +
+            `sim.result present: ${sim1.result !== undefined}.`,
+        );
+      }
       const signedEntries = [];
-      for (const entry of sim1.auth) {
+      for (const entry of p7AuthEntries) {
         if (
           entry.credentials().switch().name === 'sorobanCredentialsAddress' &&
           entry.credentials().address().address().switch().name === 'scAddressTypeContract'
@@ -1620,7 +1647,7 @@ async function main() {
         }))
         .setTimeout(300).build();
 
-      const sim2Input = SorobanRpc.assembleTransaction(tx2, { ...sim1, auth: signedEntries }).build();
+      const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
       const sim2 = await server.simulateTransaction(sim2Input);
 
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
@@ -1667,8 +1694,15 @@ async function main() {
         throw new Error(`P8: sim error before signing: ${sim1.error?.slice(0, 300)}`);
       }
 
+      const p8AuthEntries = getSimAuth(sim1);
+      if (p8AuthEntries.length === 0) {
+        throw new Error(
+          'P8: simulation returned no auth entries for method "add_signer". ' +
+            `sim.result present: ${sim1.result !== undefined}.`,
+        );
+      }
       const signedEntries = [];
-      for (const entry of sim1.auth) {
+      for (const entry of p8AuthEntries) {
         if (
           entry.credentials().switch().name === 'sorobanCredentialsAddress' &&
           entry.credentials().address().address().switch().name === 'scAddressTypeContract'
@@ -1688,7 +1722,7 @@ async function main() {
         }))
         .setTimeout(300).build();
 
-      const sim2Input = SorobanRpc.assembleTransaction(tx2, { ...sim1, auth: signedEntries }).build();
+      const sim2Input = SorobanRpc.assembleTransaction(tx2, withSimAuth(sim1, signedEntries)).build();
       const sim2 = await server.simulateTransaction(sim2Input);
 
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
