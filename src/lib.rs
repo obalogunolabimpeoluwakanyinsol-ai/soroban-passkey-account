@@ -146,10 +146,9 @@ impl CustomAccountInterface for PasskeyAccount {
         let msg_hash: Hash<32> = env.crypto().sha256(&msg);
 
         // Step 3: verify the secp256r1 signature using Soroban's native host function.
-        // Hardened, gas-cheap, audited primitive — we do NOT hand-roll ECDSA.
+        // This contract relies on the host's implementation; we do not implement ECDSA.
         env.crypto()
             .secp256r1_verify(&credential.public_key, &msg_hash, &signature_args.signature);
-        // secp256r1_verify panics on failure — reaching this line means the signature is valid.
 
         // Step 4: counter replay defense
         let asserted_counter =

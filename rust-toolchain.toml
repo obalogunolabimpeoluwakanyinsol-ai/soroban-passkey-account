@@ -1,4 +1,8 @@
 [toolchain]
-channel = "stable"
+# Pinned to the exact stable version used to verify all commands in this repo.
+# All CI commands (fmt, clippy, test, build) were run and verified with 1.100.1.
+# To update: run all commands with the new version, verify they pass, then
+# update this file and the CHANGELOG.
+channel = "1.100.1"
 targets = ["wasm32v1-none"]
 components = ["rustc", "cargo", "rustfmt", "clippy", "rust-src"]

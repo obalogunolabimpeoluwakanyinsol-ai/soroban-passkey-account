@@ -1,6 +1,6 @@
 # Contributing to soroban-passkey-account
 
-Thank you for your interest in contributing. This is a security-sensitive contract — please read this guide before submitting changes.
+This is a security-sensitive contract — please read this guide before submitting changes.
 
 ## Before you start
 
@@ -10,14 +10,27 @@ Thank you for your interest in contributing. This is a security-sensitive contra
 ## Development setup
 
 ```bash
-rustup target add wasm32-unknown-unknown
-cargo build --target wasm32-unknown-unknown --release
-cargo test
-cargo fmt
-cargo clippy -- -D warnings
+# The rust-toolchain.toml in the repo root pins the exact toolchain version.
+# rustup will install it automatically on first use.
+
+# Build the WASM artifact
+cargo build --target wasm32v1-none --release --locked
+
+# Run all tests
+cargo test --locked
+
+# Check formatting (must be clean before submitting a PR)
+cargo fmt --all -- --check
+
+# Run lints (both targets — must pass with zero warnings)
+cargo clippy --all-targets -- -D warnings
+cargo clippy --target wasm32v1-none -- -D warnings
+
+# Verify claims table against test names
+bash scripts/check_claims.sh
 ```
 
-All four commands must pass before submitting a PR.
+All six commands must pass before submitting a PR. CI runs the same commands.
 
 ## What we accept
 
@@ -34,7 +47,7 @@ See the open GitHub issues for planned v2 features. Do not implement social reco
 
 1. Fork the repo and create a branch off `main`.
 2. Write tests for your change. New security-relevant paths require tests.
-3. Run `cargo fmt`, `cargo clippy`, and `cargo test` — all must be clean.
+3. Run all six commands above — all must be clean.
 4. Open a PR with a clear description of what changed and why.
 5. A maintainer will review. Security-relevant changes require two approvals.
 

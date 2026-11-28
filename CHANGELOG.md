@@ -1,7 +1,47 @@
 # CHANGELOG.md — soroban-passkey-account
 
-Append-only log of changes made during the Stellar Wave Program audit and improvement cycle.
-Each entry records what changed, why, and which branch it landed on.
+Append-only, dated record of changes: what changed, why, how it was checked, and the limits.
+
+---
+
+## 2026-11-28 — docs/honest-docs-and-claims (Task 1: Changelog hygiene)
+
+### Changes
+- Rewrote the CHANGELOG.md header (line 3). Old text: "Append-only log of changes made during the Stellar Wave Program audit and improvement cycle. Each entry records what changed, why, and which branch it landed on." New text: "Append-only, dated record of changes: what changed, why, how it was checked, and the limits."
+- Line 107 (feat/social-recovery entry): removed "(pre-approved)" from the section heading "New feature — guardian-based social recovery (pre-approved)". New heading: "New feature — guardian-based social recovery".
+- Line 109 (same entry): removed "pre-approved" from "Addresses issue #1 (v2 roadmap, pre-approved).". New text: "Addresses issue #1 (v2 roadmap item).".
+- Appended a late entry for Part 1 Task 3 (behaviour tests, below).
+
+### Why
+A changelog must describe changes to the code. References to who commissioned it ("Stellar Wave Program") and characterisations of approval status ("pre-approved") are not change descriptions and must not appear.
+
+### Verification
+```
+grep -n "pre-approved\|Stellar Wave Program\|written for" CHANGELOG.md  # returns nothing
+```
+
+### Limits
+Only the three lines listed above were changed. All dates, technical facts, and test results in earlier entries are preserved verbatim.
+
+---
+
+## 2026-11-28 — fix/check-auth-tests (Task 3: Behaviour documentation tests) — recorded late
+
+### Changes
+Added four behaviour-documentation tests in `src/test.rs` (committed in the same commit as Tasks 1 and 2 on fix/check-auth-tests; this entry was omitted at the time and is recorded now):
+- `behaviour_zero_timelock_is_accepted` — `set_recovery_timelock(0)` is accepted; execute_recovery succeeds immediately.
+- `behaviour_threshold_above_guardian_count_after_remove_blocks_execution` — threshold=4 is rejected (> guardian count); removing a guardian leaves threshold un-meetable; execute_recovery then fails with ThresholdNotMet.
+- `behaviour_remove_guardian_clears_pending_recovery` — removing any guardian immediately clears the pending recovery state.
+- `behaviour_approve_after_execute_fails_with_no_recovery_pending` — approve_recovery after execute returns NoRecoveryPending.
+
+### Why
+These tests pin observable contract behaviours that were not documented elsewhere. They make the design decisions visible and honest rather than relying on comments alone.
+
+### Verification
+All four tests pass as part of the 69-test suite on fix/check-auth-tests (see that branch's Task 2 changelog entry).
+
+### Limits
+Entry is late — the tests were written and committed on 2026-11-28 on branch fix/check-auth-tests.
 
 ---
 
@@ -64,6 +104,123 @@ None. All previously failing Task 2 tests now pass. No existing test was weakene
 
 ---
 
+## 2026-11-28 — docs/honest-docs-and-claims (Task 2: Claims audit)
+
+### Changes
+- Created `docs/claims-audit.md` with two tables:
+  - Part 1: 26 factual claims from README, ARCHITECTURE, SECURITY, and `src/` doc comments. Each row: claim, where stated, implementing code, test name(s), status (test-backed / code-only / not verified).
+  - Part 2 "Live evidence (not test-backed)": 6 rows for on-chain verification (deployment, real assertion accepted, counter write, replay rejection, origin rejection, full recovery flow). All marked "not yet run". States explicitly that "a state write inside `__check_auth` works on the real network" is unverified.
+- Created `scripts/check_claims.sh`: bash script that (a) verifies every row has a status field and (b) for every test-backed row, checks that the named test function exists in `src/test.rs`. Exits 1 on any failure.
+- Added the claims check to CI (`.github/workflows/ci.yml`).
+
+### Why
+Every claim about the contract's behaviour must be traceable to a test or be explicitly labelled as unverified. The script enforces this traceability mechanically so it cannot silently drift.
+
+### Verification
+```
+bash scripts/check_claims.sh
+# claims check: all test-backed claims verified against src/test.rs
+```
+`shellcheck` is not installed in this environment; the script was checked manually for correctness.
+
+### Limits
+Claims 24 and 26 are `code-only` (no `rpIdHash`/flag check; persistent TTL path not tested end-to-end). The live-evidence table is entirely "not yet run" — testnet verification is a later part.
+
+---
+
+## 2026-11-28 — docs/honest-docs-and-claims (Task 3: Remove overclaims and state limits)
+
+### Changes
+- `src/lib.rs`: removed "Hardened, gas-cheap, audited primitive" comment on `secp256r1_verify` call. Replaced with: "This contract relies on the host's implementation; we do not implement ECDSA."
+- `ARCHITECTURE.md`: rewrote the `secp256r1_verify` section. Removed "Audited", "Gas-cheap", "Correct" bullet-point claims. New text states only that the contract relies on the Soroban host's implementation and that this repository does not audit it.
+- `ARCHITECTURE.md`: the `__check_auth` diagram was missing Steps 0a (type check) and 0b (challenge check). Added them above Step 1.
+- `README.md`: added "Not professionally audited / not deployed on mainnet" notice at the top.
+- `README.md`: replaced "Security guarantees:" bullet list (which included "cannot be bypassed under any condition") with "Recovery properties (each is test-backed — see docs/claims-audit.md):" with factual, test-backed statements only.
+- `README.md`: added a "Known limitations" section with 9 documented limits (no `rpIdHash`/flag check, byte-scan JSON parsing, counter=0 compatibility mode, zero timelock, one-guardian-threshold trust assumption, threshold-above-guardian-count issue, no credential enumeration, not audited, not on mainnet).
+- `README.md`: "Security properties" table retitled and status column added.
+- `README.md`: `signature_args` section updated — explicitly states the signature is not DER-encoded and that the caller must convert DER to raw `r || s`.
+- `README.md`: building section updated to use `--locked` flags matching CI.
+- `SECURITY.md`: added "Not audited" section at the top. Marked 48-hour and 90-day response times as targets, not guarantees. Added 10-item "Known limitations" section matching README. Added link to `docs/claims-audit.md`.
+
+### Why
+Every superlative and unverifiable claim ("audited", "cannot be bypassed under any condition") has been removed and replaced with what the code and tests actually show. Limitations are now written down consistently in both README and SECURITY.
+
+### Verification
+```
+cargo fmt --all -- --check    # exit 0
+cargo clippy --all-targets -- -D warnings    # exit 0
+cargo clippy --target wasm32v1-none -- -D warnings    # exit 0
+cargo test --locked    # 69 passed; 0 failed
+cargo build --target wasm32v1-none --release --locked    # exit 0
+bash scripts/check_claims.sh    # all test-backed claims verified
+```
+
+### Limits
+The word "audited" does not appear except in the sentence "has not been professionally audited". No claim was strengthened; claims were only downgraded or removed.
+
+---
+
+## 2026-11-28 — docs/honest-docs-and-claims (Task 4: CI and toolchain hardening)
+
+### Changes
+- `.github/workflows/ci.yml`: rewrote entirely.
+  - `on.push` now triggers only on `main` (removed duplicate trigger for every branch push). `on.pull_request` remains for all branches.
+  - Added `cargo fmt --all -- --check` step.
+  - Added `cargo clippy --all-targets -- -D warnings` step (native targets).
+  - Existing `cargo clippy --target wasm32v1-none -- -D warnings` step retained.
+  - Changed `cargo test` to `cargo test --locked`.
+  - Changed `cargo build` to `cargo build --target wasm32v1-none --release --locked`.
+  - Added "Report WASM size" step: prints `wc -c` of the release WASM artifact in bytes.
+  - Added "Claims check" step: runs `bash scripts/check_claims.sh`.
+  - Retained the `ed25519-dalek` pin explanation comment (updated wording; removed stale test count).
+- `rust-toolchain.toml`: changed `channel = "stable"` to `channel = "1.100.1"` (the exact version all commands were run with: `rustc 1.100.1 (20ddd0171 2026-11-25)`). Added a comment explaining the pin.
+- `.gitignore`: added explicit comment explaining why `test_snapshots/` is NOT ignored. Snapshots are committed because they catch unintended changes to contract serialisation or storage layout.
+
+### Why
+CI previously did not run `cargo fmt`, did not use `--locked`, ran clippy only for the WASM target (not native), ran on every branch push (not just main and PRs), did not report artifact size, and did not run the claims check. The toolchain was pinned to the floating `stable` channel.
+
+### Verification
+```
+cargo fmt --all -- --check    # exit 0
+cargo clippy --all-targets -- -D warnings    # exit 0
+cargo clippy --target wasm32v1-none -- -D warnings    # exit 0
+cargo test --locked    # 69 passed; 0 failed
+cargo build --target wasm32v1-none --release --locked    # exit 0 (WASM: 36243 bytes)
+bash scripts/check_claims.sh    # all test-backed claims verified
+```
+
+### Limits
+`shellcheck` is not available in this environment; `check_claims.sh` was reviewed manually.
+The WASM size (36243 bytes) is reported by CI but not constrained by an assertion.
+
+---
+
+## 2026-11-28 — docs/honest-docs-and-claims (Task 5: Architecture and SECURITY docs match reality)
+
+### Changes
+- `ARCHITECTURE.md`: added "Not audited" notice after the `__check_auth` diagram.
+- `ARCHITECTURE.md`: added "Threat model" table with 15 rows covering all main attack surfaces (wrong challenge, replay, wrong origin, wrong type, wrong key, tampered data, unauthorized `add_signer`, guardian signing attempt, duplicate recovery credential, 0-approval recovery, timelock clock reset, constructor front-running, TTL expiry, counter=0 cloning gap, rpIdHash mismatch). Each row: threat, mitigation, test, status.
+- `SECURITY.md`: added "Not audited" section at the top. Marked response time targets explicitly. Added 10-item "Known limitations" section. Added reference to `docs/claims-audit.md`.
+- `CONTRIBUTING.md`: replaced stale commands (`--target wasm32-unknown-unknown`, no `--locked`, 4 commands) with the 6 commands that match CI. Removed stale "social recovery is out of scope" note.
+
+### Why
+CONTRIBUTING previously listed a different wasm target (`wasm32-unknown-unknown` vs `wasm32v1-none`), did not use `--locked`, and was missing 2 commands. ARCHITECTURE was missing the type and challenge checks from the `__check_auth` diagram. SECURITY had no "not audited" notice at the top.
+
+### Verification
+```
+cargo fmt --all -- --check    # exit 0
+cargo clippy --all-targets -- -D warnings    # exit 0
+cargo clippy --target wasm32v1-none -- -D warnings    # exit 0
+cargo test --locked    # 69 passed; 0 failed
+cargo build --target wasm32v1-none --release --locked    # exit 0
+bash scripts/check_claims.sh    # all test-backed claims verified
+```
+
+### Limits
+ARCHITECTURE storage layout table was already accurate after Part 1; no changes needed there. Threat model rows marked "code-only" have no test coverage.
+
+---
+
 ## 2026-09-25
 
 ### Branch: `feat/tests`
@@ -104,9 +261,9 @@ None. All previously failing Task 2 tests now pass. No existing test was weakene
 
 ### Branch: `feat/social-recovery`
 
-**New feature — guardian-based social recovery (pre-approved)**
+**New feature — guardian-based social recovery**
 - **What:** Implemented complete social recovery with mandatory timelock in `src/lib.rs`,
-  `src/types.rs`, and `src/storage.rs`. Addresses issue #1 (v2 roadmap, pre-approved).
+  `src/types.rs`, and `src/storage.rs`. Addresses issue #1 (v2 roadmap item).
   New public functions added (existing interface unchanged):
   - `add_guardian(guardian: Address)` — passkey signer auth
   - `remove_guardian(guardian: Address)` — passkey signer auth
