@@ -38,6 +38,32 @@ The 2 failing tests (`test_recovery_duplicate_credential_id_rejected`, `test_rec
 
 ---
 
+## 2026-11-28 — fix/check-auth-tests (Task 2: Fix `execute_recovery` for an existing credential id)
+
+### Changes
+- `src/lib.rs` `initiate_recovery`: added a `get_credential` check before storing the pending request; returns `CredentialExists` if `new_credential_id` is already registered. This prevents the duplicate from being queued at all.
+- `src/lib.rs` `execute_recovery`: added a second `get_credential` re-check immediately before writing the credential and updating the list. If the credential was added between initiate and execute, `execute_recovery` returns `CredentialExists` **without** calling `clear_pending_recovery` — the pending request stays in place so the owner can cancel it.
+- No changes to any other function signatures, storage keys, error types, or recovery behaviours.
+
+### Why
+Before this fix, calling `execute_recovery` with a `new_credential_id` that was already registered would: silently overwrite the existing credential's public key; reset its counter to 0 (re-enabling counter=0 compatibility mode and weakening replay defence); and push a duplicate id into `list_credentials`. `add_signer` already rejects duplicates with `CredentialExists`; recovery must behave consistently with the same invariant.
+
+The dual check (at initiate and again at execute) closes a time-of-check / time-of-use race: a credential could be added via `add_signer` in the window between `initiate_recovery` and `execute_recovery`.
+
+### Verification
+```
+cargo fmt --all -- --check    # exit 0
+cargo clippy --all-targets -- -D warnings    # exit 0
+cargo clippy --target wasm32v1-none -- -D warnings    # exit 0
+cargo test --locked    # 69 passed; 0 failed
+cargo build --target wasm32v1-none --release    # exit 0
+```
+
+### Limits
+None. All previously failing Task 2 tests now pass. No existing test was weakened.
+
+---
+
 ## 2026-09-25
 
 ### Branch: `feat/tests`

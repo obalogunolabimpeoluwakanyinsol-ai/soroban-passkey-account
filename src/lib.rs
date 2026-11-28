@@ -540,6 +540,12 @@ impl PasskeyAccount {
             return Err(AccountError::RecoveryAlreadyPending);
         }
 
+        // Reject if the target credential id is already registered. Recovery must
+        // not silently overwrite an existing signer's key or reset its counter.
+        if crate::storage::get_credential(&env, &new_credential_id).is_some() {
+            return Err(AccountError::CredentialExists);
+        }
+
         // Proposer's initiation counts as their own approval
         let mut initial_approvals: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
         initial_approvals.push_back(proposer.clone());
@@ -629,6 +635,13 @@ impl PasskeyAccount {
         }
         if valid_approval_count < threshold {
             return Err(AccountError::ThresholdNotMet);
+        }
+
+        // Re-check at execution time: the credential may have been added between
+        // initiate and execute. If it now exists, fail without clearing the pending
+        // request — the owner must cancel it explicitly via cancel_recovery.
+        if crate::storage::get_credential(&env, &request.new_credential_id).is_some() {
+            return Err(AccountError::CredentialExists);
         }
 
         // Add the recovered credential as a new signer
