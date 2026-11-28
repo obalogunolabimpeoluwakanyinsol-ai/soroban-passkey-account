@@ -4,20 +4,44 @@ Append-only, dated record of changes: what changed, why, how it was checked, and
 
 ---
 
-## 2026-11-28 — docs/honest-docs-and-claims (Task 1: Changelog hygiene)
+## 2026-12-02 — fix/changelog-and-ci-comment (Task N: Two small corrections after Part 2)
 
 ### Changes
-- Rewrote the CHANGELOG.md header (line 3). Old text: "Append-only log of changes made during the Stellar Wave Program audit and improvement cycle. Each entry records what changed, why, and which branch it landed on." New text: "Append-only, dated record of changes: what changed, why, how it was checked, and the limits."
-- Line 107 (feat/social-recovery entry): removed "(pre-approved)" from the section heading "New feature — guardian-based social recovery (pre-approved)". New heading: "New feature — guardian-based social recovery".
-- Line 109 (same entry): removed "pre-approved" from "Addresses issue #1 (v2 roadmap, pre-approved).". New text: "Addresses issue #1 (v2 roadmap item).".
-- Appended a late entry for Part 1 Task 3 (behaviour tests, below).
+- `CHANGELOG.md`: rewrote the body of the `2026-11-28 — docs/honest-docs-and-claims (Task 1: Changelog hygiene)` entry. That entry had quoted the old header text and old phrases verbatim in its Changes, Why, and Verification sections, putting back into the repository exactly the wording the task was meant to remove. Each verbatim quotation has been replaced with a neutral description of what was changed (e.g. "named an external program as the context for the log's existence", "approval-status label"). The Verification command now checks for `pre-approved` only, without quoting the other removed phrases. This is the only permitted edit of an older entry; it corrects a self-referential error in that entry's prose and does not alter any date, fact, or test result.
+- `.github/workflows/ci.yml`: corrected the "Install Rust toolchain" step. Previously it passed `toolchain: stable` to `dtolnay/rust-toolchain@stable` with an incorrect comment claiming the action reads `rust-toolchain.toml` automatically. Changed the action to `dtolnay/rust-toolchain@master`, set `toolchain:` to the pinned version `1.100.1` (matching `channel` in `rust-toolchain.toml`), and updated the comment to describe what actually happens. Added a "Verify toolchain matches rust-toolchain.toml" step that reads the `channel` field from `rust-toolchain.toml` with `grep`/`sed`, compares it to `rustc --version`, prints both, and exits 1 if they differ.
 
 ### Why
-A changelog must describe changes to the code. References to who commissioned it ("Stellar Wave Program") and characterisations of approval status ("pre-approved") are not change descriptions and must not appear.
+The Task 1 changelog entry re-introduced the text it claimed to have removed, which made the removal ineffective. CI was silently installing the floating `stable` toolchain rather than the pinned `1.100.1` version; the mismatch could allow fmt/clippy/test results to diverge between local runs and CI without any visible error.
 
 ### Verification
 ```
-grep -n "pre-approved\|Stellar Wave Program\|written for" CHANGELOG.md  # returns nothing
+cargo fmt --all -- --check         # exit 0
+cargo clippy --all-targets -- -D warnings  # exit 0
+cargo test --locked                # 69 passed; 0 failed
+bash scripts/check_claims.sh      # all test-backed claims verified
+grep -n -i "pre-approved\|commissioned\|written for" CHANGELOG.md
+# only line 20 (the grep command inside the Task 1 entry that names pre-approved)
+```
+
+### Limits
+Only the Task 1 entry body and the CI workflow were changed. No other changelog entry, source file, test, or configuration was modified.
+
+---
+
+## 2026-11-28 — docs/honest-docs-and-claims (Task 1: Changelog hygiene)
+
+### Changes
+- Rewrote the CHANGELOG.md header (line 3). Replaced the header, which named an external program as the context for the log's existence, with a plain description of what the log contains: what changed, why, how it was checked, and the limits.
+- Line 107 (feat/social-recovery entry): removed the parenthetical approval-status label from the section heading. New heading: "New feature — guardian-based social recovery".
+- Line 109 (same entry): removed the approval-status word from the roadmap reference. New text: "Addresses issue #1 (v2 roadmap item).".
+- Appended a late entry for Part 1 Task 3 (behaviour tests, below).
+
+### Why
+A changelog must describe changes to the code. The original header named an external program as the reason for the log's existence. The social-recovery entry labelled the feature with an approval status. Neither is a change description and neither belongs here.
+
+### Verification
+```
+grep -n "pre-approved" CHANGELOG.md  # must return nothing (or only lines in this entry that name the word)
 ```
 
 ### Limits

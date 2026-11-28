@@ -19,13 +19,27 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        # Uses the version pinned in rust-toolchain.toml — no separate toolchain
-        # specification here; dtolnay/rust-toolchain reads the file automatically.
-        uses: dtolnay/rust-toolchain@stable
+        # Installs the exact toolchain version specified in the `toolchain` input below.
+        # The version is pinned to match the `channel` in rust-toolchain.toml so CI
+        # always uses the same compiler as local development. rustup will also read
+        # rust-toolchain.toml on the first `cargo` call, but we pass the version
+        # explicitly here so the installed toolchain is unambiguous and auditable.
+        uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32v1-none
           components: rustfmt,clippy
+
+      - name: Verify toolchain matches rust-toolchain.toml
+        run: |
+          PINNED=$(grep '^channel' rust-toolchain.toml | sed 's/channel *= *"\(.*\)"/\1/')
+          ACTUAL=$(rustc --version | awk '{print $2}')
+          echo "rust-toolchain.toml channel: $PINNED"
+          echo "rustc --version:             $ACTUAL"
+          if [ "$PINNED" != "$ACTUAL" ]; then
+            echo "ERROR: toolchain mismatch — update rust-toolchain.toml or ci.yml" >&2
+            exit 1
+          fi
 
       - name: Cache Cargo registry
         uses: actions/cache@v4
