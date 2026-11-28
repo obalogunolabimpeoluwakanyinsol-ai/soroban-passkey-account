@@ -86,3 +86,51 @@ jobs:
 
       - name: Claims check
         run: bash scripts/check_claims.sh
+
+  harness-offline:
+    name: Harness offline tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32v1-none
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-harness-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-harness-
+
+      - name: Build release WASM (required by preflight)
+        run: cargo build --target wasm32v1-none --release --locked
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install harness dependencies
+        run: npm ci
+        working-directory: testnet
+
+      - name: Run harness unit tests
+        # node --test: offline helpers only; no network calls.
+        run: node --test test/*.mjs
+        working-directory: testnet
+
+      - name: Harness preflight (offline)
+        # --preflight exits 0 if WASM is present and SDK is importable.
+        # This CI step intentionally does NOT run the live harness.
+        run: node run.mjs --preflight
+        working-directory: testnet
