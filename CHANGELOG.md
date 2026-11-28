@@ -745,3 +745,102 @@ Docs make the harness reproducible. CI catches regressions in offline helpers wi
 
 ### Limits
 Live on-chain run deferred to Part 3b. CI verifies offline tests and preflight only.
+
+---
+
+## 2026-11-28 — fix/sim-auth-shape (Tasks 1–5: Fix auth-entry read path in testnet harness)
+
+### Changes
+
+**Task 1 — SDK shape confirmed from installed source**
+
+Looked up the type definitions and transaction assembly source in the installed `@stellar/stellar-sdk 13.3.0`:
+
+- `testnet/node_modules/@stellar/stellar-sdk/lib/rpc/api.d.ts:226`:
+  ```
+  export interface SimulateHostFunctionResult {
+      auth: xdr.SorobanAuthorizationEntry[];
+  ```
+  Auth entries live at `sim.result.auth` (inside `result?: SimulateHostFunctionResult` on the parsed success type, line 261/271). There is no top-level `auth` property on the parsed success object.
+
+- `testnet/node_modules/@stellar/stellar-sdk/lib/rpc/transaction.js:49`:
+  ```
+  auth: existingAuth.length > 0 ? existingAuth : success.result.auth
+  ```
+  `assembleTransaction` reads from `success.result.auth`, not from any top-level property. The earlier `{ ...sim1, auth: signedEntries }` spread was silently ignored.
+
+Both findings agree with the description in the task; no discrepancy found, so work proceeded.
+
+**Task 2 — Two shared helpers in `testnet/lib.mjs`, used everywhere in `run.mjs`**
+
+- Added and exported `getSimAuth(sim)`: returns `sim?.result?.auth ?? []`. Never reads top-level `sim.auth`.
+- Added and exported `withSimAuth(sim, entries)`: returns `{ ...sim, result: { ...sim.result, auth: entries } }`. Does not mutate the input. Keeps `result.retval` and all other fields.
+- Replaced every `sim1.auth` read in `testnet/run.mjs` with `getSimAuth(sim1)`.
+- Replaced every `{ ...sim1, auth: signedEntries }` spread with `withSimAuth(sim1, signedEntries)`.
+- Error messages on "no auth entries" now include the method name and whether `sim.result` was present (e.g., `simulation returned no auth entries for method "add_signer". sim.result present: false`).
+- Affected locations: `callWithPasskeyAuth`, `expectSimulationError`, and inline copies in P4, P5, P6, P7, P8 bodies.
+
+Verification: `grep -n "sim1\.auth\|, auth: signedEntries" testnet/run.mjs` prints nothing (exit 0, empty output).
+
+**Task 3 — Offline tests in `testnet/test/sim-auth.mjs`**
+
+New test file, 69 tests total (29 new in this file):
+- `getSimAuth` returns entries from `result.auth`.
+- `getSimAuth` returns `[]` when `sim.result` is absent.
+- `getSimAuth` returns `[]` when `sim.result.auth` is absent.
+- `getSimAuth` does NOT read top-level `sim.auth` (a fake with only top-level `auth` returns `[]`).
+- `getSimAuth` returns `[]` for null/undefined input.
+- `withSimAuth` replaces `result.auth`, keeps `result.retval`, keeps all top-level fields, does not mutate the original `sim` or `sim.result`.
+- `withSimAuth` output passes `SorobanRpc.Api.isSimulationSuccess`.
+- Integration test using the real `assembleTransaction` (offline): signed entries injected via `withSimAuth` appear in `op.auth` of the assembled transaction.
+- Regression test documenting the old broken pattern: `{ ...sim, auth: [...] }` is silently ignored by `assembleTransaction` (no entries in `op.auth`).
+
+The integration test with `assembleTransaction` was possible offline. `assembleTransaction` only reads `sim.transactionData` (a `SorobanDataBuilder`), `sim.minResourceFee`, and `sim.result.auth` — all constructable offline. No network is required.
+
+**Task 4 — Remove duplicate `WASM hash:` log line**
+
+`uploadWasm` already logs `WASM hash: ${wasmHash}` at the point of computation. The main flow had a second copy in the final summary table. The summary copy was removed. The upload log line is unchanged. `WASM hash:` now appears exactly once in the output.
+
+**Task 5 — `docs/testnet.md` Findings note**
+
+Added a dated entry to the Findings section of `docs/testnet.md` describing the auth-read bug, what changed, and that the full live run has not yet passed as of this change.
+
+### Why
+
+The first live run against testnet reached P2 (`add_signer`) and immediately failed with "simulation returned no auth entries". In SDK 13.3.0 a parsed successful simulation keeps auth entries at `sim.result.auth`; the harness was reading `sim.auth` (undefined). The same wrong shape was used when handing signed entries back to `assembleTransaction` via `{ ...sim, auth: signedEntries }`, which `assembleTransaction` silently ignored because it reads `success.result.auth`. Both bugs prevented any passkey-authorized call from succeeding.
+
+### Verification (real commands and results)
+
+```
+cargo fmt --all -- --check
+# (no output) — exit 0
+
+cargo clippy --all-targets -- -D warnings
+# Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.52s — exit 0
+
+cargo test --locked
+# test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.46s
+
+bash scripts/check_claims.sh
+# claims check: all test-backed claims verified against src/test.rs
+
+grep -n "sim1\.auth\|, auth: signedEntries" testnet/run.mjs
+# (no output) — exit 0
+
+cd testnet && node --test test/*.mjs
+# ℹ tests 69
+# ℹ suites 12
+# ℹ pass 69
+# ℹ fail 0
+# ℹ duration_ms 693.004827
+
+node run.mjs --preflight
+# PREFLIGHT: all checks passed
+# Preflight-only mode: exiting.
+```
+
+### Limits
+
+- The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
+- SDK stays pinned at 13.3.0.
+- `docs/claims-audit.md` live-evidence rows remain `not yet run`.

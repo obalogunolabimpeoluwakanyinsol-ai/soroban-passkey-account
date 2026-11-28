@@ -238,3 +238,22 @@ What changed in the harness as a result:
 - **The SDK stays pinned at 13.3.0** (upgrading it is deferred; the raw-RPC path removes the dependency on the broken parser).
 
 Unit tests for `pollTransaction` and `rpcGetTransaction` (with an injected fake `fetch`, injectable deadline and interval) live in `testnet/test/poll.mjs`; the garbage-`resultMetaXdr` case proves the metadata is never parsed in the polling path.
+
+---
+
+## Findings — P2 failed: auth entries read from wrong property (fix/sim-auth-shape)
+
+After the polling fix, the second live run attempt reached check P2 (`add_signer`) and failed immediately with:
+
+    P2 add_signer: simulation returned no auth entries
+
+The harness read authorization entries from `sim.auth` (top-level), but in SDK 13.3.0 a parsed successful simulation keeps them at `sim.result.auth` (type `SimulateHostFunctionResult.auth`, `lib/rpc/api.d.ts:226`). `assembleTransaction` also reads from `success.result.auth` (`lib/rpc/transaction.js:49`), so even if the read had not thrown, spreading `{ ...sim, auth: signedEntries }` would have silently been ignored.
+
+What changed:
+
+- Two pure helpers added to `testnet/lib.mjs` and exported: `getSimAuth(sim)` reads from `sim.result.auth`; `withSimAuth(sim, entries)` returns a copy with `result.auth` replaced, keeping `result.retval` and all other fields intact.
+- Every `sim1.auth` read and every `{ ...sim1, auth: signedEntries }` spread in `run.mjs` replaced with `getSimAuth(sim1)` and `withSimAuth(sim1, signedEntries)`. The error message when no entries are found now includes the method name and whether `sim.result` was present.
+- Tests in `testnet/test/sim-auth.mjs` cover the helpers and include a live `assembleTransaction` integration test (offline) that confirms the signed entries reach `op.auth`, plus a test that documents the old broken spread pattern was silently ignored.
+- Duplicate `WASM hash:` log line removed from `main()` (it was already logged inside `uploadWasm`).
+
+The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
