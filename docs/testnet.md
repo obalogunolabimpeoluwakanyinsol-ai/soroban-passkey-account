@@ -1,0 +1,213 @@
+# Testnet harness
+
+## What it does
+
+The harness in `testnet/` deploys the `soroban-passkey-account` contract fresh on every run to Stellar testnet and exercises the full on-chain path with real P-256 signatures produced by a software key (not a hardware authenticator or browser).
+
+**The harness signs with a software P-256 key, not a real device or browser.** Real WebAuthn authenticators are not involved. The harness is a correctness and integration test for the contract, not a security audit of a user-facing application.
+
+### Checks (P1–P11)
+
+| ID  | What it verifies |
+|-----|-----------------|
+| P1  | Constructor: `get_allowed_origin` returns the configured origin, `list_credentials` has exactly one credential, counter is 0. |
+| P2  | Passkey-authorised `add_signer` on-chain: a real assertion is accepted, `list_credentials` grows to 2, `get_counter(credId1)` becomes 1. This is the primary evidence that `__check_auth` works on-chain (including the counter storage write inside `__check_auth`). |
+| P3  | Counter replay: re-using counter=1 is rejected with `CounterNotIncreased (#3)`; counter=2 is accepted and stored. |
+| P4  | Wrong origin in `clientDataJSON` is rejected with `OriginMismatch (#4)`. Rejected in simulation; no transaction reaches the chain. |
+| P5  | Signature from a different key is rejected. The host's `secp256r1_verify` raises a host error; the exact error text is printed as observed. Rejected in simulation. |
+| P6  | Wrong challenge (challenge does not match the signature payload) is rejected with `ChallengeMismatch (#16)`. Rejected in simulation. |
+| P7  | Wrong `type` field (`"webauthn.create"`) is rejected with `InvalidType (#17)`. Rejected in simulation. |
+| P8  | Unknown credential id is rejected with `CredentialNotFound (#2)`. Rejected in simulation. |
+| P9  | The second credential authorises `remove_signer` calls that remove two credentials, leaving only one. |
+| P10 | Full recovery on real ledger time: guardian added, 60-second timelock set, recovery initiated, early `execute_recovery` rejected with `TimelockNotElapsed (#14)`, harness polls ledger close time (not wall clock), then `execute_recovery` succeeds once the timelock elapses. |
+| P11 | `initiate_recovery` with an already-registered credential id is rejected with `CredentialExists (#18)`. Rejected in simulation. |
+
+### What is NOT covered
+
+- Mainnet deployment.
+- Real hardware authenticators (FIDO2 keys, Touch ID, Face ID).
+- Real browsers, WebAuthn APIs, or RP servers.
+- `rpIdHash` and user-presence/user-verification flags (the contract does not check them).
+- Load, concurrent access, or performance.
+- Security audit or formal verification.
+- Storage archival behaviour under real network TTL pressure.
+
+---
+
+## Prerequisites
+
+```
+Node.js >= 20
+Rust toolchain as pinned in rust-toolchain.toml
+cargo build --target wasm32v1-none --release --locked   # builds the WASM
+npm ci (run once inside testnet/)
+```
+
+The harness requires a live connection to Stellar testnet:
+- RPC: `https://soroban-testnet.stellar.org`
+- Friendbot: `https://friendbot.stellar.org`
+
+---
+
+## Exact commands to run
+
+```sh
+# 1. Build the WASM (from the repo root):
+source ~/.cargo/env   # if cargo is not on your PATH
+cargo build --target wasm32v1-none --release --locked
+
+# 2. Install harness dependencies (first run only):
+cd testnet && npm ci
+
+# 3. Run offline tests (no network required):
+node --test test/*.mjs
+
+# 4. Offline preflight check:
+node run.mjs --preflight
+
+# 5. Full live run (requires testnet access):
+node run.mjs
+```
+
+From the repo root, the equivalent is:
+```sh
+cargo build --target wasm32v1-none --release --locked
+cd testnet && npm ci && node run.mjs
+```
+
+The full console output is also written to `testnet/last-run.txt` (git-ignored).
+
+---
+
+## How the assertion is built and signed
+
+Each call to a contract function that uses `env.current_contract_address().require_auth()` requires a `WebAuthnAssertion` to be supplied in the Soroban authorisation entry. The harness builds this in four steps:
+
+### Step 1 — Obtain the signature payload
+
+The harness simulates the transaction to obtain the Soroban `SorobanAuthorizationEntry`. From the entry's credentials it reads:
+- `nonce` (i64 assigned by the host per simulation)
+- sets `signatureExpirationLedger = latestLedger + 100`
+
+It then builds the `HashIdPreimage` for `envelopeTypeSorobanAuthorization`:
+
+```
+HashIdPreimage {
+  networkId:               SHA-256(TESTNET_PASSPHRASE),
+  nonce:                   <from credentials>,
+  signatureExpirationLedger: <latestLedger + 100>,
+  invocation:              <rootInvocation from auth entry>,
+}
+```
+
+The 32-byte `signature_payload` is `SHA-256(preimage.toXDR())`.
+
+This is exactly what the Soroban host passes to `__check_auth` as the `signature_payload` argument.
+
+### Step 2 — Build `clientDataJSON`
+
+```json
+{"type":"webauthn.get","challenge":"<base64url(signature_payload)>","origin":"https://passkey-testnet.example.com","crossOrigin":false}
+```
+
+Field order is fixed (type → challenge → origin → crossOrigin). This matches what browsers produce and what the contract's byte-scanner in `verify_challenge_in_client_data_json` expects.
+
+### Step 3 — Build `authenticatorData`
+
+A 37-byte buffer:
+- bytes 0–31: 32 zero bytes (fake rpIdHash — the contract does not check it)
+- byte 32: `0x05` (user-present bit 0 and user-verified bit 2)
+- bytes 33–36: big-endian counter (uint32)
+
+The counter starts at 1 for the first real call and increments. The contract enforces `asserted > stored`; re-using a counter value is rejected with `CounterNotIncreased`.
+
+### Step 4 — Sign and normalise
+
+The signed message is `authenticatorData || SHA-256(clientDataJSON)`. The harness computes `SHA-256(signed_message)` (a 32-byte digest) and signs it with the P-256 private key using Node's `crypto.createSign('SHA256')`.
+
+The resulting DER signature is converted to raw 64-byte `r || s`. If `s > n/2` (high-S), `s` is replaced with `n - s` (low-S normalisation). The Soroban host's `secp256r1_verify` requires low-S form.
+
+The 64-byte `r || s` is placed in `WebAuthnAssertion.signature`.
+
+This construction is verified to match the Rust test helper `P256TestKey::make_assertion` in `src/test.rs`; the cross-check test in `testnet/test/helpers.mjs` asserts the same signed message structure.
+
+### ScVal layout
+
+`WebAuthnAssertion` is encoded as an `ScMap` with `ScSymbol` keys in lexicographic order (required by Soroban):
+
+| Key (lexicographic order) | Value type |
+|--------------------------|-----------|
+| `authenticator_data`     | `Bytes`   |
+| `client_data_json`       | `Bytes`   |
+| `credential_id`          | `Bytes`   |
+| `signature`              | `Bytes` (64 bytes, `BytesN<64>` in contract) |
+
+---
+
+## Expected output format
+
+```
+=================================================================
+soroban-passkey-account testnet harness
+Started: 2026-11-28T10:00:00.000Z
+=================================================================
+=== PREFLIGHT ===
+  OK: Node.js 24.x.x
+  OK: WASM found at ...
+  ...
+PREFLIGHT: all checks passed
+
+=== ACCOUNTS ===
+  Payer:     G...
+  Guardian1: G...
+  ...
+
+=== WASM UPLOAD ===
+  Uploading WASM (36243 bytes)…
+  Submitted WASM upload → hash: <64-char hash>
+  Explorer: https://stellar.expert/explorer/testnet/tx/<hash>
+  WASM hash: <64-char hex>
+
+=== DEPLOY ===
+  Deploying contract (salt: ...)…
+  ...
+  Contract ID:  C...
+  Explorer:     https://stellar.expert/explorer/testnet/contract/C...
+
+=== CHECKS ===
+  P1: PASS — origin="https://passkey-testnet.example.com", credentials=1, counter=0
+  P2: PASS — SUCCESS tx: <64-char hash> — https://stellar.expert/explorer/testnet/tx/...
+  ...
+  P11: PASS — CredentialExists (#18) — rejected in simulation (no transaction)
+
+=================================================================
+SUMMARY
+=================================================================
+  Contract ID:  C...
+  WASM hash:    <64-char hex>
+  ...
+  P1   PASS      ...
+  P2   PASS      ...
+  ...
+RESULT: ALL CHECKS PASSED
+```
+
+If a check fails, the script exits non-zero and prints `RESULT: FAIL`.
+
+---
+
+## What a failure means
+
+- `FAIL — exception: ...`: an unexpected JavaScript or SDK error; check the stack trace.
+- `FAIL — expected CredentialNotFound but simulation SUCCEEDED`: the contract did not reject a bad assertion; possible regression in `__check_auth`.
+- `FAIL — unexpected error: ...`: the rejection happened but with a different error code than expected; the error codes in `AccountError` in `src/types.rs` may have changed.
+- `SKIPPED`: a check was skipped because a preceding check did not pass. Skipped is never a pass.
+- `PREFLIGHT: FAILED`: WASM not built, Node.js too old, or SDK not installed.
+
+---
+
+## Safety
+
+The harness generates fresh throwaway Stellar accounts via `Keypair.random()` and funds them through Friendbot. These accounts are discarded after the run. Private keys are never written to disk or printed.
+
+The optional environment variable `FORBIDDEN_CONTRACT_IDS` (comma-separated StrKey contract IDs) causes the run to halt if the freshly-deployed contract ID matches any entry. This prevents the harness from accidentally re-testing a fixed contract from a previous run. If the variable is not set, the check is skipped with a printed notice.

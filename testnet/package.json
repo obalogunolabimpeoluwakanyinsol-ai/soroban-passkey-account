@@ -1,0 +1,18 @@
+{
+  "name": "soroban-passkey-account-testnet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Testnet harness for soroban-passkey-account. Signs passkey-style assertions and runs the contract on Stellar testnet.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.mjs",
+    "start": "node run.mjs",
+    "preflight": "node run.mjs --preflight"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "13.3.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -5,3 +5,8 @@ target/
 # storage layout. If a code change legitimately alters contract state, the
 # snapshot files must be regenerated (by running cargo test) and committed
 # alongside the change.
+
+# Testnet harness — node_modules and run output are never committed.
+# Keys are generated in-memory per run and never written to disk.
+testnet/node_modules/
+testnet/last-run.txt

@@ -580,3 +580,135 @@ the default minimum ledger TTL, making accounts unrecoverable and losing credent
 - `cargo test`: **50 passed, 0 failed** (net change: removed 2 obsolete tests, added 2 new ones — `test_constructor_sets_state`, `test_instance_ttl_bumped_after_write`; baseline was 51 before task changes, one test was split into replacements).
 - `cargo clippy -- -D warnings`: **clean** (0 errors, 0 warnings). Two pre-existing clippy lints fixed: `manual_range_contains` and `needless_range_loop` in `verify_challenge_in_client_data_json`.
 - `cargo fmt --check`: **clean**.
+
+---
+
+## 2026-11-28 — feat/testnet-harness (Task 0: Step 0 — versions and network check)
+
+### Changes
+- Branch `feat/testnet-harness` created from `main`.
+- No code changes in this task; Step 0 is a reporting step only.
+
+### Why
+Part 3a requires verifying tool versions and network reachability before writing any code.
+
+### Verification (real commands and results)
+- `cargo --version`: cargo 1.100.1 (3acc79c0c 2026-11-05)
+- `rustc --version`: rustc 1.100.1 (20ddd0171 2026-11-25)
+- `rustup target list --installed | grep wasm`: wasm32v1-none
+- `node --version`: v24.22.2
+- `npm --version`: 11.19.1
+- `stellar --version`: command not found — not in PATH. Harness does not use the Stellar CLI; all operations go through `@stellar/stellar-sdk`.
+- `cargo fmt --all -- --check`: clean (exit 0)
+- `cargo clippy --all-targets -- -D warnings`: clean
+- `cargo clippy --target wasm32v1-none -- -D warnings`: clean
+- `cargo test --locked`: 69 passed, 0 failed
+- `cargo build --target wasm32v1-none --release --locked`: Finished release profile
+- Network: `curl -s -X POST https://soroban-testnet.stellar.org -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}'` → `{"status":"healthy","latestLedger":5966427}`. Network IS reachable from this environment.
+
+### Limits
+Live on-chain run not performed in this task.
+
+---
+
+## 2026-11-28 — feat/testnet-harness (Task 1: Harness skeleton and offline helpers)
+
+### Changes
+- `testnet/lib.mjs`: offline helpers (`base64url`, `buildClientDataJson`, `buildAuthenticatorData`, `signAssertion`, `derToRaw`, `normalizeS`, `uncompressedPublicKey`, `generateP256KeyPair`, `buildWebAuthnAssertionScVal`).
+- `testnet/test/helpers.mjs`: 40 unit tests covering all helpers, low-S normalisation for 200 random keys, and a cross-check suite that verifies JS encoding matches Rust `P256TestKey::make_assertion` in `src/test.rs`.
+- `testnet/package.json`: private, ESM, `@stellar/stellar-sdk` pinned to `13.3.0`.
+- `.gitignore`: `testnet/node_modules/` and `testnet/last-run.txt` appended.
+
+### Why
+Offline helpers are the foundation for all on-chain tests. Cross-checking against the Rust test helper ensures JS and Rust encodings cannot silently diverge.
+
+### Verification (real commands and results)
+- `cd testnet && node --test test/*.mjs`: 40 passed, 0 failed
+- `cargo fmt --all -- --check`: clean
+- `cargo clippy --all-targets -- -D warnings`: clean
+- `cargo test --locked`: 69 passed, 0 failed
+
+### Limits
+No network calls. Helpers are offline only.
+
+---
+
+## 2026-11-28 — feat/testnet-harness (Task 2: Build, deploy and signed-call flow)
+
+### Changes
+- `testnet/run.mjs`: full harness (~1870 lines). Key components:
+  - `runPreflight()`: offline checks (Node version, WASM present, SDK installed).
+  - `loadContractSpec(wasm)`: parses the `contractspecv0` WASM custom section with `WebAssembly.Module.customSections` and `@stellar/stellar-base` XdrReader; returns a `contract.Spec` instance. The raw-WASM `new contract.Spec(bytes)` pattern is incorrect and was replaced.
+  - `uploadWasm`, `deployContract`: upload WASM and deploy with constructor arguments; extract contract ID using `StrKey.encodeContract`. Deployer address passed as `new Address(publicKey)` (not `xdrPublicKey()`).
+  - `signAuthEntry`: builds `HashIdPreimage` for `envelopeTypeSorobanAuthorization`, hashes to get 32-byte payload, builds `clientDataJSON`/`authenticatorData`, signs with P-256, constructs `WebAuthnAssertion` ScVal.
+  - `callWithPasskeyAuth`: simulate → sign → re-simulate (enforcing) → submit and poll.
+  - `callWithGuardianAuth`: uses guardian as transaction source (satisfies `proposer.require_auth()` through envelope signature).
+  - `expectSimulationError`, `expectGuardianSimulationError`: rejection checks with exact error code assertions.
+  - `pollTransaction`: raw `getTransaction` polling; parsing errors propagate (no `catch { continue }`).
+  - Forbidden-ID safety check via `FORBIDDEN_CONTRACT_IDS` env var.
+  - Output tee to `testnet/last-run.txt` (git-ignored).
+
+### Why
+The deploy-and-sign flow connects the offline helpers to the on-chain reality. WASM spec parsing ensures `funcArgsToScVals`/`funcResToNative` work correctly.
+
+### Verification (real commands and results)
+- `cd testnet && node run.mjs --preflight`: PREFLIGHT all checks passed
+- `cd testnet && node --test test/*.mjs`: 40 passed, 0 failed
+- `cargo fmt --all -- --check`: clean
+- `cargo clippy --all-targets -- -D warnings`: clean
+- `cargo test --locked`: 69 passed, 0 failed
+- `cargo build --target wasm32v1-none --release --locked`: Finished release profile
+- Live run: NOT YET RUN (deferred to Part 3b)
+
+### Limits
+Live on-chain results not available in this part. All live evidence claims remain `not yet run`.
+
+---
+
+## 2026-11-28 — feat/testnet-harness (Task 3: Checks P1–P11)
+
+### Changes
+- `testnet/run.mjs` checks P1–P11 fully implemented.
+- P1: constructor state (origin, credential count, counter=0).
+- P2: passkey-authorised `add_signer` on-chain (counter=1, 2 credentials).
+- P3: counter replay rejected (CounterNotIncreased #3); counter=2 accepted. Uses `credId3` for the passing call so P9 can clean up exactly.
+- P4–P8: simulation-only rejection tests (OriginMismatch #4, host sig error, ChallengeMismatch #16, InvalidType #17, CredentialNotFound #2).
+- P9: kp2 removes credId1 and credId3, leaving only credId2 (1 credential).
+- P10: full recovery — add guardian, 60 s timelock, initiate, early execute rejected (TimelockNotElapsed #14), poll ledger close time, execute succeeds after timelock.
+- P11: `initiate_recovery` with still-registered credId2 rejected (CredentialExists #18).
+- Cascading SKIPPED when earlier check fails.
+
+### Why
+The check sequence covers every contract invariant that requires a live network.
+
+### Verification (real commands and results)
+- `cd testnet && node run.mjs --preflight`: PREFLIGHT all checks passed
+- `cd testnet && node --test test/*.mjs`: 40 passed, 0 failed
+- Live checks P1–P11: NOT YET RUN
+
+### Limits
+Live results deferred to Part 3b.
+
+---
+
+## 2026-11-28 — feat/testnet-harness (Task 4: Output, docs, CI)
+
+### Changes
+- `docs/testnet.md` created: prerequisites, exact run commands, assertion-building walkthrough (all 4 steps), expected output format, failure meanings, and explicit "not covered" list.
+- `docs/claims-audit.md`: live-evidence rows (L1–L6) remain `not yet run`; no content changed (claims audit was already correct).
+- `.github/workflows/ci.yml`: added `harness-offline` job — installs Node 20, runs `npm ci`, executes `node --test test/*.mjs` and `node run.mjs --preflight`. Live harness is NOT run in CI.
+
+### Why
+Docs make the harness reproducible. CI catches regressions in offline helpers without testnet access.
+
+### Verification (real commands and results)
+- `cd testnet && node run.mjs --preflight`: PREFLIGHT all checks passed
+- `cd testnet && node --test test/*.mjs`: 40 passed, 0 failed
+- `cargo fmt --all -- --check`: clean
+- `cargo clippy --all-targets -- -D warnings`: clean
+- `cargo test --locked`: 69 passed, 0 failed
+- `cargo build --target wasm32v1-none --release --locked`: Finished release profile
+- `bash scripts/check_claims.sh`: claims check: all test-backed claims verified against src/test.rs
+
+### Limits
+Live on-chain run deferred to Part 3b. CI verifies offline tests and preflight only.
