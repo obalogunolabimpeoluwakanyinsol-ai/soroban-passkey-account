@@ -258,6 +258,8 @@ What changed:
 
 The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
 
+**Result:** the full run passed on 2026-11-28. All 11 checks passed. See [`docs/testnet-run.md`](testnet-run.md) for the complete record.
+
 ---
 
 ## Findings — rejection checks could not see contract error codes (fix/rejection-error-codes)
@@ -279,6 +281,8 @@ What changed:
 - Offline tests in `testnet/test/error-codes.mjs` cover all extraction paths and the name-map/Rust-source agreement check.
 
 The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
+
+**Result:** the full run passed on 2026-11-28. All 11 checks passed. See [`docs/testnet-run.md`](testnet-run.md) for the complete record.
 
 ---
 
@@ -312,3 +316,5 @@ What changed in the harness:
 - Failure messages from caught exceptions are now truncated: 300 characters in the summary table and 1,000 characters in the console output, with a trailing "… (truncated, full text in last-run.txt)" marker. `last-run.txt` always gets the full text.
 
 The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
+
+**Result:** the full run passed on 2026-11-28. All 11 checks passed. See [`docs/testnet-run.md`](testnet-run.md) for the complete record.
