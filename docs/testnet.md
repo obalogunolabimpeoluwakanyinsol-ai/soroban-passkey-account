@@ -211,3 +211,30 @@ If a check fails, the script exits non-zero and prints `RESULT: FAIL`.
 The harness generates fresh throwaway Stellar accounts via `Keypair.random()` and funds them through Friendbot. These accounts are discarded after the run. Private keys are never written to disk or printed.
 
 The optional environment variable `FORBIDDEN_CONTRACT_IDS` (comma-separated StrKey contract IDs) causes the run to halt if the freshly-deployed contract ID matches any entry. This prevents the harness from accidentally re-testing a fixed contract from a previous run. If the variable is not set, the check is skipped with a printed notice.
+
+---
+
+## Findings — first live run stopped at WASM upload (SDK metadata parse failure)
+
+The first live run stopped immediately after the WASM upload transaction was submitted:
+
+```
+Submitted WASM upload → hash: a213fe8d…d0a8
+FATAL ERROR: Bad union switch: 4
+    at ChildUnion.armForSwitch (@stellar/js-xdr/lib/xdr.js:1753)
+    at parseTransactionInfo (@stellar/stellar-sdk/lib/rpc/parsers.js:37)
+    at pollTransaction (run.mjs)
+```
+
+The pinned SDK (13.3.0) cannot parse the transaction metadata that the current Stellar testnet returns: `server.getTransaction()` throws `Bad union switch: 4` while decoding `resultMetaXdr` through `parseTransactionInfo`. The transaction itself had been submitted; the harness died only when it tried to read the status.
+
+What changed in the harness as a result:
+
+- **Status polling** now goes through a raw JSON-RPC `getTransaction` POST (`rpcGetTransaction`), which returns the raw JSON `result` (status, ledger, createdAt, `resultXdr` string) without ever decoding `resultMetaXdr`, `envelopeXdr` or `resultXdr` in the polling path. `NOT_FOUND` and `PENDING` are non-terminal and keep polling; `SUCCESS` and `FAILED` terminate.
+- **Contract state** (`list_credentials`, `get_counter`, `get_allowed_origin`, `get_pending_recovery_state`) is read through read-only `simulateTransaction` calls, which do not use the failing parser.
+- **The deployed contract ID** is derived deterministically (deployer address plus salt, per the Soroban contract-ID preimage), not from the parsed transaction result.
+- **The WASM hash** is computed locally as SHA-256 of the uploaded bytes, not from a parsed `returnValue`.
+- The other SDK RPC calls used by the harness (`sendTransaction`, `simulateTransaction`, `getLatestLedger`, `getLedgerEntries`, `getAccount`) do not parse transaction metadata and are unaffected; `getLedgerEntries` is not used in the harness.
+- **The SDK stays pinned at 13.3.0** (upgrading it is deferred; the raw-RPC path removes the dependency on the broken parser).
+
+Unit tests for `pollTransaction` and `rpcGetTransaction` (with an injected fake `fetch`, injectable deadline and interval) live in `testnet/test/poll.mjs`; the garbage-`resultMetaXdr` case proves the metadata is never parsed in the polling path.

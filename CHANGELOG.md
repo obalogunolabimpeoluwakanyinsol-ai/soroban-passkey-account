@@ -4,6 +4,39 @@ Append-only, dated record of changes: what changed, why, how it was checked, and
 
 ---
 
+## 2026-11-28 — fix/raw-rpc-polling (Task 3a-2: Replace SDK transaction polling with raw JSON-RPC)
+
+### Changes
+- `testnet/run.mjs`: removed all calls to `server.getTransaction()`. Replaced with two new functions:
+  - `rpcGetTransaction(hash)` — POSTs `{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":{"hash":"..."}}` to the RPC URL using Node's `fetch`; returns the raw JSON `result`; throws hard on a JSON-RPC `error` object.
+  - `pollTransaction(txHash, opts)` — polls via `rpcGetTransaction`; `NOT_FOUND` and `PENDING` are non-terminal and keep polling; `FAILED` throws with the hash and raw `resultXdr` (falls back to raw base64 if XDR decode throws, without rethrowing); timeout throws with the last status seen; the loop never swallows unexpected exceptions; `deadlineMs` and `intervalMs` are injectable for tests.
+- `testnet/run.mjs` — `uploadWasm`: removed `response.returnValue` read from the transaction result; WASM hash is now computed locally as `SHA-256(wasm bytes)`, which is exactly what the Soroban host stores.
+- `testnet/run.mjs` — `deployContract`: removed `response.returnValue` parse for the contract ID; contract ID is now derived from the XDR `HashIdPreimage.envelopeTypeContractId` (deployer address + salt), which is exactly what the Soroban host computes.
+- `testnet/run.mjs` — `submitAndPoll`: updated signature and return value to reflect that `pollTransaction` now throws on FAILED and TIMEOUT, so the caller no longer inspects a status enum; returns `{ txHash, result }` where `result` is the raw poll result.
+- All contract state values (`list_credentials`, `get_counter`, `get_allowed_origin`, `get_pending_recovery_state`) are read via `simulateTransaction`, which was already the case; confirmed and unchanged.
+- `testnet/test/poll.mjs`: new unit test file with 16 tests covering `rpcGetTransaction` and `pollTransaction` with an injected fake `fetch`: `NOT_FOUND → PENDING → SUCCESS` returns SUCCESS; `FAILED` throws with the hash; only `NOT_FOUND` until deadline throws an error containing `NOT_FOUND`; a JSON-RPC error throws with its message; a `SUCCESS` result with garbage `resultMetaXdr` does not throw (metadata never parsed); a `fetch` that throws propagates; the `resultXdr` decode failure falls back to raw base64.
+- `docs/testnet.md`: added "Findings" section documenting the parse failure, what changed, and what did not (SDK stays pinned at 13.3.0).
+
+### Why
+The pinned SDK (13.3.0) calls `parseTransactionInfo` while decoding the response from `server.getTransaction()`. That function fails with `Bad union switch: 4` on the transaction metadata returned by the current Stellar testnet. The raw JSON-RPC path returns the same data as an opaque JSON object and never touches the broken parser.
+
+### Verification
+```
+cargo fmt --all -- --check         # exit 0
+cargo clippy --all-targets -- -D warnings  # exit 0 (Finished dev profile, 69 Rust tests)
+cargo test --locked                # 69 passed; 0 failed
+bash scripts/check_claims.sh      # all test-backed claims verified
+cd testnet && node --test test/*.mjs  # 56 passed; 0 failed (16 new poll tests + 40 existing)
+node run.mjs --preflight           # all preflight checks passed
+```
+Live run (`node run.mjs`): requires testnet access; deferred to the owner.
+
+### Limits
+- SDK stays at 13.3.0; not upgraded.
+- `docs/claims-audit.md` live-evidence rows remain `not yet run`.
+- Contract source, Rust tests, and all other files are unchanged.
+
+
 ## 2026-12-02 — fix/changelog-and-ci-comment (Task N: Two small corrections after Part 2)
 
 ### Changes

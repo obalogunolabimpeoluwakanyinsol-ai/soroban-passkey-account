@@ -166,32 +166,91 @@ function runPreflight() {
 // ---------------------------------------------------------------------------
 
 /**
- * Poll getTransaction until SUCCESS / FAILED / deadline.
- * Uses the SDK's server.getTransaction as the primary path.
- * Returns { status, response }.
+ * Call the getTransaction JSON-RPC method directly, bypassing the SDK parser
+ * that cannot handle current testnet transaction metadata (SDK 13.3.0 compat).
+ *
+ * Returns the raw `result` object from the JSON-RPC response:
+ *   { status, ledger?, createdAt?, resultXdr? }
+ *
+ * Throws a hard error if the JSON-RPC response contains an `error` field.
+ *
+ * @param {string} hash  - transaction hash (hex)
+ * @param {string} [rpcUrl]  - RPC endpoint (defaults to TESTNET_RPC_URL)
+ * @returns {Promise<object>}  raw result
  */
-async function pollTransaction(server, txHash) {
-  const deadline = Date.now() + POLL_DEADLINE_MS;
-  let lastStatus = 'PENDING';
-  let lastResponse = null;
+async function rpcGetTransaction(hash, rpcUrl = TESTNET_RPC_URL) {
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'getTransaction',
+    params: { hash },
+  });
+  const resp = await fetch(rpcUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
+  if (!resp.ok) {
+    throw new Error(`rpcGetTransaction HTTP ${resp.status} for hash ${hash}`);
+  }
+  const json = await resp.json();
+  if (json.error) {
+    throw new Error(`rpcGetTransaction JSON-RPC error: ${json.error.message ?? JSON.stringify(json.error)}`);
+  }
+  return json.result;
+}
+
+/**
+ * Poll getTransaction via raw JSON-RPC until SUCCESS or FAILED.
+ *
+ * NOT_FOUND and PENDING (and any other non-terminal status) keep polling.
+ * On timeout, throws with the last status seen.
+ * On FAILED, throws with the hash and the raw resultXdr string; falls back to
+ * printing the raw base64 if XDR decoding fails.
+ *
+ * Returns { status: 'SUCCESS', result } on success.
+ *
+ * @param {string} txHash
+ * @param {{ intervalMs?: number, deadlineMs?: number }} [opts]
+ */
+async function pollTransaction(txHash, opts = {}) {
+  const intervalMs = opts.intervalMs ?? POLL_INTERVAL_MS;
+  const deadlineMs = opts.deadlineMs ?? POLL_DEADLINE_MS;
+  const deadline = Date.now() + deadlineMs;
+  let lastStatus = 'NOT_FOUND';
 
   while (Date.now() < deadline) {
-    // Do NOT wrap in catch { continue } — a parsing error must surface.
-    const resp = await server.getTransaction(txHash);
-    lastStatus = resp.status;
-    lastResponse = resp;
+    // Raw JSON-RPC call: never touches the SDK's broken parser for tx metadata.
+    const result = await rpcGetTransaction(txHash);
+    lastStatus = result.status ?? 'NOT_FOUND';
 
-    if (resp.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-      return { status: 'SUCCESS', response: resp };
+    if (lastStatus === 'SUCCESS') {
+      return { status: 'SUCCESS', result };
     }
-    if (resp.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-      return { status: 'FAILED', response: resp };
+
+    if (lastStatus === 'FAILED') {
+      const rawXdr = result.resultXdr ?? null;
+      let xdrDetail = rawXdr ?? '(no resultXdr)';
+      if (rawXdr) {
+        try {
+          // Attempt a human-readable decode; fall back to raw base64 if SDK throws.
+          const decoded = xdr.TransactionResult.fromXDR(rawXdr, 'base64');
+          xdrDetail = decoded.result().switch().name;
+        } catch {
+          xdrDetail = rawXdr; // raw base64 fallback — do not rethrow
+        }
+      }
+      throw new Error(`Transaction FAILED. Hash: ${txHash}. resultXdr: ${xdrDetail}`);
     }
-    // NOT_FOUND or any other status: keep polling
-    await sleep(POLL_INTERVAL_MS);
+
+    // NOT_FOUND, PENDING, or unknown: keep polling (non-terminal).
+    await sleep(intervalMs);
   }
 
-  return { status: 'TIMEOUT', response: lastResponse, lastStatus };
+  throw new Error(
+    `Transaction polling timed out after ${deadlineMs / 1000}s. ` +
+      `Last status: ${lastStatus}. Hash: ${txHash}`,
+  );
 }
 
 function sleep(ms) {
@@ -200,7 +259,11 @@ function sleep(ms) {
 
 /**
  * Submit a transaction and poll to completion.
- * Returns the final response or throws on FAILED/TIMEOUT.
+ * Returns the final raw result or throws on FAILED/TIMEOUT.
+ *
+ * pollTransaction now uses raw JSON-RPC and throws on FAILED or TIMEOUT,
+ * so callers that want to read returnValue must use simulation, not this.
+ *
  * @param {SorobanRpc.Server} server
  * @param {Transaction} tx  signed transaction envelope
  * @param {string} label    for log output
@@ -232,23 +295,12 @@ async function submitAndPoll(server, tx, label) {
     }
   }
 
-  const { status, response, lastStatus } = await pollTransaction(server, txHash);
+  // pollTransaction uses raw JSON-RPC; throws on FAILED or timeout.
+  const { status, result } = await pollTransaction(txHash);
 
-  if (status === 'SUCCESS') {
-    log(`  ${label}: SUCCESS (hash: ${txHash})`);
-    return { txHash, response };
-  }
-  if (status === 'TIMEOUT') {
-    throw new Error(
-      `${label} polling timed out after ${POLL_DEADLINE_MS / 1000}s. Last status: ${lastStatus}. Hash: ${txHash}`,
-    );
-  }
-  // FAILED
-  const meta = response?.resultMetaXdr;
-  throw new Error(
-    `${label} transaction FAILED. Hash: ${txHash}. ` +
-      (meta ? `resultMeta: ${meta}` : 'no meta available'),
-  );
+  // status is always 'SUCCESS' here — FAILED and TIMEOUT already threw.
+  log(`  ${label}: SUCCESS (hash: ${txHash})`);
+  return { txHash, result };
 }
 
 // ---------------------------------------------------------------------------
@@ -293,17 +345,14 @@ async function uploadWasm(server, payerKeypair) {
   const assembled = SorobanRpc.assembleTransaction(tx, sim).build();
   assembled.sign(payerKeypair);
 
-  const { txHash, response } = await submitAndPoll(server, assembled, 'WASM upload');
+  const { txHash, result } = await submitAndPoll(server, assembled, 'WASM upload');
 
-  // Extract the wasm hash from returnValue
-  const wasmHash = response.returnValue
-    ? Buffer.from(response.returnValue.bytes()).toString('hex')
-    : null;
-
-  if (!wasmHash) {
-    throw new Error('WASM upload succeeded but no returnValue in response');
-  }
-
+  // The raw poll result does not include a decoded returnValue (by design — the
+  // SDK 13.3.0 parser is broken for current testnet metadata).  The WASM hash
+  // is the SHA-256 of the uploaded WASM bytes, which the host always uses.
+  // Compute it locally rather than reading it from the transaction result.
+  const wasmHash = createHash('sha256').update(wasm).digest('hex');
+  log(`  WASM upload confirmed (hash: ${txHash})`);
   log(`  WASM hash: ${wasmHash}`);
   return wasmHash;
 }
@@ -344,32 +393,41 @@ async function deployContract(server, payerKeypair, wasmHash, constructorArgs) {
   const assembled = SorobanRpc.assembleTransaction(tx, sim).build();
   assembled.sign(payerKeypair);
 
-  const { txHash, response } = await submitAndPoll(server, assembled, 'contract deploy');
+  const { txHash: deployTxHash } = await submitAndPoll(server, assembled, 'contract deploy');
 
-  // Extract the deployed contract ID from the return value (Address ScVal)
-  let contractId = null;
-  if (response.returnValue) {
-    try {
-      // The return value of createCustomContract is the new contract's address
-      const ret = response.returnValue;
-      const switchName = ret.switch().name;
-      if (switchName === 'scvAddress') {
-        const scAddress = ret.address();
-        if (scAddress.switch().name === 'scAddressTypeContract') {
-          const idBytes = scAddress.contractId();
-          contractId = StrKey.encodeContract(idBytes);
-        }
-      }
-    } catch (e) {
-      log(`  Warn: could not parse contract ID from returnValue: ${e.message}`);
-    }
-  }
+  // The SDK 13.3.0 parser cannot read current testnet transaction metadata, so
+  // we cannot rely on the parsed returnValue from the transaction result.
+  // Instead, derive the contract ID deterministically from the deployer address
+  // and salt, which is exactly what the Soroban host does:
+  //
+  //   contractId = SHA-256(
+  //     HashIdPreimage::contractId {
+  //       network_id: SHA-256(passphrase),
+  //       contract_id_preimage: contractId {
+  //         from_address: { address: deployerAddress, salt: salt }
+  //       }
+  //     }
+  //   )
+  const networkId = hash(Buffer.from(TESTNET_PASSPHRASE));
+  const preimageContractId = xdr.HashIdPreimage.envelopeTypeContractId(
+    new xdr.HashIdPreimageContractId({
+      networkId,
+      contractIdPreimage: xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+        new xdr.ContractIdPreimageFromAddress({
+          address: xdr.ScAddress.scAddressTypeAccount(
+            xdr.PublicKey.publicKeyTypeEd25519(
+              StrKey.decodeEd25519PublicKey(payerKeypair.publicKey()),
+            ),
+          ),
+          salt,
+        }),
+      ),
+    }),
+  );
+  const contractIdBytes = hash(preimageContractId.toXDR());
+  const contractId = StrKey.encodeContract(contractIdBytes);
 
-  if (!contractId) {
-    throw new Error('Deploy succeeded but could not extract contractId from returnValue');
-  }
-
-  return { contractId, deployTxHash: txHash };
+  return { contractId, deployTxHash };
 }
 
 // ---------------------------------------------------------------------------
