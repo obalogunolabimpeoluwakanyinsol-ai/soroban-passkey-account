@@ -14,7 +14,7 @@ The harness in `testnet/` deploys the `soroban-passkey-account` contract fresh o
 | P2  | Passkey-authorised `add_signer` on-chain: a real assertion is accepted, `list_credentials` grows to 2, `get_counter(credId1)` becomes 1. This is the primary evidence that `__check_auth` works on-chain (including the counter storage write inside `__check_auth`). |
 | P3  | Counter replay: re-using counter=1 is rejected with `CounterNotIncreased (#3)`; counter=2 is accepted and stored. |
 | P4  | Wrong origin in `clientDataJSON` is rejected with `OriginMismatch (#4)`. Rejected in simulation; no transaction reaches the chain. |
-| P5  | Signature from a different key is rejected. The host's `secp256r1_verify` raises a host error; the exact error text is printed as observed. Rejected in simulation. |
+| P5  | Signature from a different key is rejected. The Soroban host's `verify_sig_ecdsa_secp256r1` traps with an `sceCrypto` error; `AccountError::InvalidSignature` (#5) is never returned. The check asserts the host crypto trap is present in the diagnostic events and that no contract error code appears. Rejected in simulation. |
 | P6  | Wrong challenge (challenge does not match the signature payload) is rejected with `ChallengeMismatch (#16)`. Rejected in simulation. |
 | P7  | Wrong `type` field (`"webauthn.create"`) is rejected with `InvalidType (#17)`. Rejected in simulation. |
 | P8  | Unknown credential id is rejected with `CredentialNotFound (#2)`. Rejected in simulation. |
@@ -277,5 +277,38 @@ What changed:
 - P5 (wrong key): `secp256r1_verify` panics at the host level before `__check_auth` returns a typed error. The Rust test `check_auth_wrong_key_rejected` asserts only `is_err()`, not a specific code. P5 now expects code `#5` (`InvalidSignature`) and will FAIL if the host does not emit it, confirming the actual host behaviour on the next run.
 - P3 knock-on fixed: a `p3CredId3Registered` flag prevents P9 from attempting to remove an unregistered `credId3` when P3's counter=2 step did not complete.
 - Offline tests in `testnet/test/error-codes.mjs` cover all extraction paths and the name-map/Rust-source agreement check.
+
+The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.
+
+---
+
+## Findings — P5 wrong-key check and P10 recovery-state decoding (fix/p5-crypto-p10-decode)
+
+After the `fix/rejection-error-codes` changes, P1–P4 and P6–P9 passed on testnet with their expected contract error codes. P5 and P10 remained broken for different reasons.
+
+### P5: host crypto trap, not AccountError::InvalidSignature
+
+The diagnostic events for the wrong-key case showed (in order): `fn_call add_signer`, `fn_call __check_auth`, then `error` with type `sceCrypto` and text `failed secp256r1 verification`, then another `sceCrypto` event with `escalating error to VM trap from failed host function call: verify_sig_ecdsa_secp256r1`.
+
+This confirms that the host function `verify_sig_ecdsa_secp256r1` **traps** on a bad signature rather than returning a value that the contract can inspect. The contract's `AccountError::InvalidSignature` variant is therefore never returned on the live network for the wrong-key case. The harness was expecting code `#5`, which never appeared; that expectation is incorrect.
+
+What changed in the harness:
+
+- `findCryptoFailure(sim)` added to `testnet/lib.mjs` and exported. It walks `sim.events` and returns `{ found: boolean, texts: string[] }`. `found` is true only if at least one event has an `scvError` of type `sceCrypto` in its topics AND the event data contains the string `secp256r1`. It never throws.
+- P5 now passes only when: (1) the simulation was rejected; (2) `findCryptoFailure(sim).found` is true; and (3) no `Error(Contract, #N)` code is present. If a contract code appears or no crypto failure is found, P5 fails and prints the event summaries.
+- The P5 label changed to "Wrong key rejected (host secp256r1 verification failure)". The pass message states explicitly that the host traps with a crypto error and that `AccountError::InvalidSignature` is not returned.
+- `AccountError::InvalidSignature` is currently unreachable on the live network: the host traps before the contract can return it. This is documented in the known-limits section.
+
+### P10: spec decoder crash on Option<RecoveryRequest>
+
+`get_pending_recovery_state` returns `Option<RecoveryRequest>`, a struct with five fields (`approvals`, `initiated_at`, `new_credential_id`, `new_public_key`, `proposer`). The harness read it through `spec.funcResToNative(method, retval)`, which threw `ScSpecType scSpecTypeOption was not map` when it encountered the Option wrapper around the struct map. This is an SDK 13.3.0 spec-decoder bug, not a contract bug.
+
+What changed in the harness:
+
+- `decodeScValWith(scVal, scValToNative)` added to `testnet/lib.mjs` and exported. This is the pure conversion step: it calls the provided `scValToNative` function and returns the result. It can be tested offline by passing a mock converter.
+- `readContractRaw(...)` added to `run.mjs`: same simulation as `readCall` but returns `decodeScValWith(retval, scValToNative)` instead of `spec.funcResToNative(method, retval)`.
+- P10 and P11 now use `readContractRaw` for `get_pending_recovery_state`. The result is a plain JS object; `initiated_at` is a `BigInt` (from `scvU64`), `new_credential_id` and `new_public_key` are `Buffer`s (from `scvBytes`), `proposer` and entries in `approvals` are strings (StrKey-encoded addresses).
+- `initiated_at` is compared as `Number(initiatedAtRaw)` — safe because Unix timestamps fit in a 53-bit JS integer until year 285428.
+- Failure messages from caught exceptions are now truncated: 300 characters in the summary table and 1,000 characters in the console output, with a trailing "… (truncated, full text in last-run.txt)" marker. `last-run.txt` always gets the full text.
 
 The full live run (`node run.mjs`) has not yet passed as of this change; it requires testnet access and is deferred to the owner.

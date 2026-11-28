@@ -493,6 +493,181 @@ function renderScVal(val) {
 }
 
 /**
+ * Walk a single xdr.DiagnosticEvent looking for a crypto failure from the
+ * Soroban host's secp256r1_verify host function.
+ *
+ * Returns true if the event's topics contain an scvError of type sceCrypto
+ * AND the event's data contains a string with "secp256r1".
+ *
+ * Never throws.
+ *
+ * @param {xdr.DiagnosticEvent} ev
+ * @returns {boolean}
+ */
+function eventHasCryptoSecp256r1(ev) {
+  if (!ev || typeof ev.event !== 'function') return false;
+  try {
+    const ce = ev.event();
+    const body = ce.body().value();
+    const topics = body.topics();
+    const data = body.data();
+
+    // Topics must contain at least one scvError of type sceCrypto
+    let hasCryptoErr = false;
+    if (Array.isArray(topics)) {
+      for (const t of topics) {
+        if (!t || typeof t.switch !== 'function') continue;
+        try {
+          if (t.switch().name === 'scvError') {
+            const err = t.error();
+            if (err && typeof err.switch === 'function' && err.switch().name === 'sceCrypto') {
+              hasCryptoErr = true;
+              break;
+            }
+          }
+        } catch {
+          // skip malformed topic
+        }
+      }
+    }
+    if (!hasCryptoErr) return false;
+
+    // Data must contain a string mentioning "secp256r1"
+    const dataStr = renderScVal(data);
+    if (dataStr.includes('secp256r1')) return true;
+
+    // Also try extracting a raw string from data if renderScVal didn't catch it
+    if (data && typeof data.switch === 'function') {
+      try {
+        const name = data.switch().name;
+        if (name === 'scvString') {
+          const s = data.str();
+          const raw = typeof s === 'string' ? s : (s?.toString?.() ?? '');
+          if (raw.includes('secp256r1')) return true;
+        } else if (name === 'scvVec') {
+          const items = data.vec() ?? [];
+          for (const item of items) {
+            if (!item || typeof item.switch !== 'function') continue;
+            if (item.switch().name === 'scvString') {
+              const s = item.str();
+              const raw = typeof s === 'string' ? s : (s?.toString?.() ?? '');
+              if (raw.includes('secp256r1')) return true;
+            }
+          }
+        }
+      } catch {
+        // skip
+      }
+    }
+  } catch {
+    // malformed event — not a crypto failure
+  }
+  return false;
+}
+
+/**
+ * Walk sim.events looking for the host secp256r1 crypto failure that occurs
+ * when verify_sig_ecdsa_secp256r1 is called with an invalid signature.
+ *
+ * The Soroban host does NOT return AccountError::InvalidSignature (#5) in
+ * this case — it traps with a host-level crypto error.  The diagnostic events
+ * show (in order): fn_call add_signer, fn_call __check_auth, error sceCrypto
+ * "failed secp256r1 verification", error sceCrypto "escalating error to VM
+ * trap from failed host function call: verify_sig_ecdsa_secp256r1".
+ *
+ * This function checks only the diagnostic events, not the top-level
+ * sim.error string, because the crypto variant name in sceCrypto is confirmed
+ * through the event structure.
+ *
+ * Returns:
+ *   { found: boolean, texts: string[] }
+ *   found — true only if at least one event has an scvError of type sceCrypto
+ *           in its topics AND the event data contains the string "secp256r1".
+ *   texts — short human-readable summaries of events that matched.
+ *
+ * Never throws.
+ *
+ * @param {object} sim  SimulateTransactionResponse (or any object)
+ * @returns {{ found: boolean, texts: string[] }}
+ */
+export function findCryptoFailure(sim) {
+  const texts = [];
+  if (!Array.isArray(sim?.events)) return { found: false, texts };
+
+  for (let i = 0; i < sim.events.length; i++) {
+    const ev = sim.events[i];
+    if (eventHasCryptoSecp256r1(ev)) {
+      try {
+        const ce = ev.event();
+        const body = ce.body().value();
+        const topics = body.topics();
+        const data = body.data();
+        const topicStrs = Array.isArray(topics) ? topics.map(renderScVal).join(', ') : '?';
+        const dataStr = renderScVal(data);
+        texts.push(`event[${i}]: topics=[${topicStrs}] data=${dataStr}`.slice(0, 300));
+      } catch {
+        texts.push(`event[${i}]: (crypto failure, details undecodable)`);
+      }
+    }
+  }
+
+  return { found: texts.length > 0, texts };
+}
+
+/**
+ * Decode an ScVal returned from get_pending_recovery_state (or any contract
+ * function) without going through the spec decoder.
+ *
+ * Uses @stellar/stellar-sdk's scValToNative, which converts:
+ *   - scvU64   → BigInt
+ *   - scvBytes → Buffer
+ *   - scvAddress → string (StrKey)
+ *   - scvVec   → Array
+ *   - scvMap   → plain object (symbol keys become string keys)
+ *   - scvOption(None) → null
+ *
+ * This avoids the SDK bug where spec.funcResToNative throws
+ * "ScSpecType scSpecTypeOption was not map" when it encounters an Option
+ * wrapping a struct map.
+ *
+ * @param {xdr.ScVal} scVal
+ * @returns {any}
+ */
+export function decodeScValNative(scVal) {
+  // Import scValToNative from the SDK.  It is a named export of
+  // @stellar/stellar-sdk (re-exported from @stellar/stellar-base).
+  // We use a dynamic import to keep this module loadable even if the SDK is
+  // not installed (the import throws at call time, not at module load time).
+  // For synchronous use we rely on the SDK being already loaded at this point.
+  //
+  // We require the caller to pass the scValToNative function to avoid a
+  // circular dependency or a top-level dynamic import.  See readContractRaw
+  // in run.mjs which passes it in.
+  //
+  // However, to keep lib.mjs self-contained and testable, we export this
+  // pure conversion step as a named function that takes a plain scVal and
+  // a converter function.
+  throw new Error(
+    'decodeScValNative: use decodeScValWith(scVal, scValToNative) instead',
+  );
+}
+
+/**
+ * Convert an ScVal to a native JS value using the provided scValToNative
+ * function (from @stellar/stellar-sdk).
+ *
+ * This is the pure step that can be tested offline by passing a mock
+ * scValToNative.  In production, pass the real scValToNative.
+ *
+ * @param {xdr.ScVal} scVal
+ * @param {(v: xdr.ScVal) => any} scValToNative
+ * @returns {any}
+ */
+export function decodeScValWith(scVal, scValToNative) {
+  return scValToNative(scVal);
+}
+
+/**
  * Extract all AccountError contract error codes from a failed simulation.
  *
  * Sources checked, in order:

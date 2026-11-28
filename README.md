@@ -221,6 +221,12 @@ or known gaps, not necessarily bugs. See also `SECURITY.md`.
 - **No on-chain credential enumeration beyond `list_credentials`.** There is no way to
   discover credentials from outside the contract other than by calling `list_credentials`.
 
+- **`AccountError::InvalidSignature` is currently unreachable.** The Soroban host's
+  `verify_sig_ecdsa_secp256r1` traps with a host-level crypto error when given a bad
+  signature; it does not return a value the contract can inspect. As a result,
+  `AccountError::InvalidSignature` (#5) is never returned — the host aborts before
+  `__check_auth` can return a typed error.
+
 - **Not professionally audited.** This contract has not been reviewed by an independent
   security firm.
 
