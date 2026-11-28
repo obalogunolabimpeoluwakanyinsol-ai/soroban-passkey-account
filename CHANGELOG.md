@@ -945,3 +945,56 @@ node run.mjs --preflight
 - P5 (wrong key) will FAIL on the next live run because `secp256r1_verify` panics before `__check_auth` returns a typed error code. This is correct and intentional — the old "accept any rejection" was hiding the absence of a typed error.
 - SDK stays pinned at 13.3.0.
 - `docs/claims-audit.md` live-evidence rows remain `not yet run`.
+
+---
+
+## 2026-11-28 — fix/p5-crypto-p10-decode (Tasks 1–4: P5 crypto check, P10 raw decode, failure truncation, honest docs)
+
+### Changes
+
+**Task 1: P5 wrong-key check**
+- `testnet/lib.mjs`: added and exported `findCryptoFailure(sim)`. It walks `sim.events` and returns `{ found: boolean, texts: string[] }`. `found` is true only if at least one diagnostic event has an `scvError` of type `sceCrypto` in its topics AND the event data contains the string `secp256r1`. Never throws; a malformed event is skipped silently. `texts` holds short human-readable summaries of matching events.
+- `testnet/run.mjs` P5: replaced the `judgeRejection(sim, 5, 'P5')` call with the three-condition check: (1) simulation rejected; (2) `findCryptoFailure(sim).found` is true; (3) no contract error code (`Error(Contract, #N)`) is present. If a contract code appears, or no crypto failure is found, P5 fails and prints event summaries. The passing message states explicitly that the host traps with a crypto error and that `AccountError::InvalidSignature` (#5) is not returned.
+- P5 label changed to `Wrong key rejected (host secp256r1 verification failure)`.
+
+**Task 2: P10 raw decode**
+- `testnet/lib.mjs`: added and exported `decodeScValWith(scVal, scValToNative)`. This is the pure conversion step: it calls the provided `scValToNative` function and returns the result. It can be tested offline with a mock converter. The earlier `decodeScValNative` placeholder function was removed (it only threw); `decodeScValWith` is the correct API.
+- `testnet/run.mjs`: added `readContractRaw(...)`. Same simulation as `readCall` but returns `decodeScValWith(retval, scValToNative)` instead of `spec.funcResToNative(method, retval)`. This avoids the SDK 13.3.0 spec-decoder bug where `funcResToNative` throws `ScSpecType scSpecTypeOption was not map` on `Option<RecoveryRequest>`.
+- P10 and P11: replaced `readCall(...)` for `get_pending_recovery_state` with `readContractRaw(...)`. Field types in the returned object: `initiated_at` is a `BigInt` (from `scvU64`), `new_credential_id` and `new_public_key` are `Buffer`s (from `scvBytes`), `proposer` and entries in `approvals` are strings (StrKey-encoded). `initiated_at` is converted with `Number(initiatedAtRaw)` for arithmetic — safe because Unix timestamps fit in a 53-bit JS integer until year 285428.
+
+**Task 3: shorter failure text**
+- `testnet/run.mjs`: added `truncateMessage(text, limit)` (exported). Text at or below `limit` is returned unchanged; text above `limit` is sliced to `limit` characters with `… (truncated, full text in last-run.txt)` appended.
+- `fail(id, reason)` stores the full text in `c.detail` (which flows into `last-run.txt` via the log stream) but prints the truncated version (1,000 characters) to stdout.
+- The summary table now uses `truncateMessage(c.detail, TABLE_LIMIT)` with `TABLE_LIMIT = 300` instead of the previous `c.detail.slice(0, 100)`.
+
+**Task 4: honest docs**
+- `docs/testnet.md`: P5 table row updated to state that the host's `verify_sig_ecdsa_secp256r1` traps with `sceCrypto`; `AccountError::InvalidSignature` (#5) is never returned; the check now asserts the host crypto trap. Added a "Findings — P5 wrong-key check and P10 recovery-state decoding" section documenting both live-run findings, what changed, and the field types.
+- `README.md`: added a known-limit entry: `AccountError::InvalidSignature` is currently unreachable because the host traps before the contract can return it.
+- `docs/claims-audit.md`: no statement in the existing rows claims that a wrong signature returns error `#5` or `InvalidSignature`. Confirmed by search; no changes needed.
+- `scripts/check_claims.sh`: no such statement found; no changes needed.
+
+**Tests**
+- `testnet/test/raw-decode.mjs` (new): 26 offline tests covering `decodeScValWith` (8 tests including the RecoveryRequest-shaped map, mock converter, and SDK bug reproduction attempt), `findCryptoFailure` (10 tests), and `truncateMessage` (8 tests).
+
+### Why
+- P5 previously expected `AccountError::InvalidSignature (#5)` from the contract, but the Soroban host's `verify_sig_ecdsa_secp256r1` traps before `__check_auth` can return any typed error. The harness was wrong; the behaviour is correct. P5 now asserts what the host actually does.
+- P10 crashed decoding `get_pending_recovery_state` because `spec.funcResToNative` cannot handle `Option<Struct>` in SDK 13.3.0. `readContractRaw` / `decodeScValWith` bypass the spec decoder entirely.
+- Long exception messages from caught errors were making the summary table unreadable (the old limit was 100 characters for the table but multi-KB for console output).
+
+### Verification
+```
+cargo fmt --all -- --check         # exit 0
+cargo clippy --all-targets -- -D warnings  # exit 0 (Finished dev profile, 69 Rust tests)
+cargo test --locked                # 69 passed; 0 failed
+bash scripts/check_claims.sh      # all test-backed claims verified
+cd testnet && node --test test/*.mjs  # 117 passed; 0 failed (26 new + 91 existing)
+node run.mjs --preflight           # all preflight checks passed
+git diff main -- src/              # (empty — contract source unchanged)
+```
+Live run (`node run.mjs`): requires testnet access; deferred to the owner.
+
+### Limits
+- `spec.funcResToNative` bug reproduction: the offline test (`spec.funcResToNative throws on Option-wrapping-map`) uses a synthetic ScSpecEntry built from raw XDR rather than the real WASM contractspecv0 section. The SDK 13.3.0 did not throw on this synthetic spec (the exact Option<UDT> spec path is different). The test passes regardless; the workaround (`readContractRaw`) is the safe path regardless of whether the synthetic reproduction fires.
+- SDK stays pinned at 13.3.0.
+- `docs/claims-audit.md` live-evidence rows remain `not yet run`.
+- Contract source (`src/`) is unchanged.

@@ -28,7 +28,7 @@ import {
   StrKey,
 } from '@stellar/stellar-sdk';
 
-import { rpc as SorobanRpc, contract } from '@stellar/stellar-sdk';
+import { rpc as SorobanRpc, contract, scValToNative } from '@stellar/stellar-sdk';
 
 import {
   base64url,
@@ -41,6 +41,8 @@ import {
   getSimAuth,
   withSimAuth,
   extractContractErrorCodes,
+  findCryptoFailure,
+  decodeScValWith,
   AUTH_ERROR_NAMES,
 } from './lib.mjs';
 
@@ -206,6 +208,27 @@ function logErr(...args) {
 // Check registry
 // ---------------------------------------------------------------------------
 
+// Truncation limits for failure messages.
+// The full text is always stored in last-run.txt via _logStream.
+// The summary table uses TABLE_LIMIT; the main console output uses OUTPUT_LIMIT.
+const TABLE_LIMIT = 300;
+const OUTPUT_LIMIT = 1000;
+const TRUNCATION_MARKER = '… (truncated, full text in last-run.txt)';
+
+/**
+ * Truncate `text` to at most `limit` characters, appending the truncation
+ * marker when the text was actually truncated.
+ *
+ * @param {string} text
+ * @param {number} limit
+ * @returns {string}
+ */
+export function truncateMessage(text, limit) {
+  if (typeof text !== 'string') text = String(text ?? '');
+  if (text.length <= limit) return text;
+  return text.slice(0, limit) + TRUNCATION_MARKER;
+}
+
 let _checks = [];
 function registerCheck(id, label) {
   _checks.push({ id, label, status: 'PENDING', detail: '' });
@@ -217,8 +240,10 @@ function pass(id, detail = '') {
 }
 function fail(id, reason) {
   const c = _checks.find((x) => x.id === id);
+  // Store the full text so last-run.txt gets it.
   if (c) { c.status = 'FAIL'; c.detail = reason; }
-  log(`  ${id}: FAIL — ${reason}`);
+  // Print a truncated version to stdout (1,000 characters).
+  log(`  ${id}: FAIL — ${truncateMessage(reason, OUTPUT_LIMIT)}`);
 }
 function skip(id, reason) {
   const c = _checks.find((x) => x.id === id);
@@ -979,6 +1004,54 @@ async function readCall({ server, payerKeypair, contractId, spec, method, args }
 }
 
 // ---------------------------------------------------------------------------
+// Raw read call — bypasses the spec decoder, uses scValToNative directly.
+//
+// Use this for methods whose return type is Option<Struct> (e.g.
+// get_pending_recovery_state).  The spec decoder throws
+// "ScSpecType scSpecTypeOption was not map" when it encounters an Option
+// wrapping a struct map.  scValToNative converts the XDR directly:
+//   - scvU64        → BigInt
+//   - scvBytes      → Buffer
+//   - scvAddress    → string (StrKey-encoded)
+//   - scvVec        → Array
+//   - scvMap        → plain JS object (symbol keys become string property names)
+//   - scvOption(None) → null
+//
+// Do not use this for get_counter, list_credentials, or get_allowed_origin —
+// those already work via readCall/spec and must not be changed.
+// ---------------------------------------------------------------------------
+
+async function readContractRaw({ server, payerKeypair, contractId, spec, method, args }) {
+  const account = await server.getAccount(payerKeypair.publicKey());
+  const invokeArgs = spec.funcArgsToScVals(method, args);
+
+  const tx = new TransactionBuilder(account, {
+    fee: '100000',
+    networkPassphrase: TESTNET_PASSPHRASE,
+  })
+    .addOperation(
+      Operation.invokeContractFunction({
+        contract: contractId,
+        function: method,
+        args: invokeArgs,
+      }),
+    )
+    .setTimeout(300)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new Error(`${method} raw read simulation error: ${sim.error}`);
+  }
+
+  const retval = sim.result?.retval;
+  if (retval === undefined) return null;
+  // decodeScValWith is the pure step exported from lib.mjs; scValToNative is
+  // the SDK function imported at the top of this file.
+  return decodeScValWith(retval, scValToNative);
+}
+
+// ---------------------------------------------------------------------------
 // Guardian call that expects rejection
 // ---------------------------------------------------------------------------
 
@@ -1193,7 +1266,7 @@ async function main() {
   registerCheck('P2', 'Passkey-authorised add_signer on-chain');
   registerCheck('P3', 'Counter replay rejected; counter 2 accepted');
   registerCheck('P4', 'Wrong origin rejected (OriginMismatch)');
-  registerCheck('P5', 'Wrong key signature rejected');
+  registerCheck('P5', 'Wrong key rejected (host secp256r1 verification failure)');
   registerCheck('P6', 'Wrong challenge rejected (ChallengeMismatch)');
   registerCheck('P7', 'Wrong type rejected (InvalidType)');
   registerCheck('P8', 'Unknown credential rejected (CredentialNotFound)');
@@ -1498,7 +1571,7 @@ async function main() {
   // -----------------------------------------------------------------------
   // P5: Wrong key (signature from a different key)
   // -----------------------------------------------------------------------
-  log('\n--- P5: Wrong key rejected ---');
+  log('\n--- P5: Wrong key rejected (host secp256r1 verification failure) ---');
   if (!p2Passed) {
     skip('P5', 'P2 did not pass');
   } else {
@@ -1566,23 +1639,47 @@ async function main() {
       if (!SorobanRpc.Api.isSimulationError(sim2)) {
         fail('P5', 'expected rejection for wrong key but simulation SUCCEEDED');
       } else {
-        // Expected: InvalidSignature = #5.
-        //
-        // NOTE: src/lib.rs calls env.crypto().secp256r1_verify() which panics
-        // on failure rather than returning AccountError::InvalidSignature — the
-        // Rust test check_auth_wrong_key_rejected asserts only is_err(), not a
-        // specific code.  The host-level panic surfaces as Error(Auth,
-        // InvalidAction) with no contract code in the top-level error string.
-        // The real code may appear in diagnostic events, or may not appear at
-        // all because the host aborted before __check_auth returned a typed
-        // error.  This check expects code #5; if the host does not emit it,
-        // the check will FAIL and the next run will confirm the host behaviour.
+        // The Soroban host's verify_sig_ecdsa_secp256r1 traps on a bad
+        // signature — it does NOT return AccountError::InvalidSignature (#5).
+        // The trap surfaces in diagnostic events as an ScError of type
+        // sceCrypto.  P5 passes only when all three of the following hold:
+        //   1. The simulation was rejected.
+        //   2. At least one diagnostic event has an sceCrypto topic AND the
+        //      data string contains "secp256r1".
+        //   3. No contract error code (Error(Contract, #N)) is present —
+        //      confirming that __check_auth never returned a typed error.
         debugDumpSim('P5', sim2);
-        const verdict = judgeRejection(sim2, 5, 'P5');
-        if (verdict.ok) {
-          pass('P5', `InvalidSignature (#5) — rejected in simulation (no transaction)`);
+        const cryptoResult = findCryptoFailure(sim2);
+        const { codes } = extractContractErrorCodes(sim2);
+
+        if (!cryptoResult.found) {
+          // No crypto failure found in events — something else went wrong.
+          const { texts } = extractContractErrorCodes(sim2);
+          const eventSummary = texts.length > 0 ? texts.join(' | ') : '(no diagnostic events)';
+          fail(
+            'P5',
+            `rejected but no host secp256r1 crypto failure found in diagnostic events. ` +
+              `top-level error: "${String(sim2?.error ?? '').slice(0, 200)}". ` +
+              `diagnostic events: ${eventSummary}`,
+          );
+        } else if (codes.length > 0) {
+          // A contract error appeared — unexpected; some other typed error fired.
+          const { texts } = extractContractErrorCodes(sim2);
+          const eventSummary = texts.length > 0 ? texts.join(' | ') : '(no diagnostic events)';
+          fail(
+            'P5',
+            `rejected with a contract error code (${describeCodes(codes)}) but expected ` +
+              `only a host crypto trap — no contract code should appear. ` +
+              `diagnostic events: ${eventSummary}`,
+          );
         } else {
-          fail('P5', verdict.message);
+          pass(
+            'P5',
+            `Wrong key rejected — host traps with sceCrypto secp256r1 failure. ` +
+              `The host's verify_sig_ecdsa_secp256r1 traps before __check_auth returns ` +
+              `a typed error; AccountError::InvalidSignature (#5) is NOT returned. ` +
+              `Crypto events: ${cryptoResult.texts.join(' | ')}`,
+          );
         }
       }
     } catch (e) {
@@ -1992,15 +2089,30 @@ async function main() {
       // Step 5: wait for the timelock to elapse.
       // Poll ledger close time until > initiated_at + 60s.
       log('    P10: waiting for 60-second timelock to elapse (polling ledger time)…');
-      const recoveryState = await readCall({
+      // Use readContractRaw to avoid the SDK spec decoder bug where
+      // spec.funcResToNative throws "ScSpecType scSpecTypeOption was not map"
+      // on Option<RecoveryRequest>.  scValToNative returns the struct as a
+      // plain JS object with these field types:
+      //   initiated_at      → BigInt  (u64 in Rust)
+      //   new_credential_id → Buffer  (Bytes in Rust)
+      //   new_public_key    → Buffer  (BytesN<65> in Rust)
+      //   proposer          → string  (Address, StrKey-encoded)
+      //   approvals         → string[] (Vec<Address>)
+      const recoveryState = await readContractRaw({
         server, payerKeypair, contractId, spec,
         method: 'get_pending_recovery_state', args: {},
       });
-      const initiatedAt = recoveryState?.initiated_at ?? recoveryState?.initiatedAt;
-      if (!initiatedAt) {
-        throw new Error('P10: could not read initiated_at from pending recovery state');
+      // initiated_at is a BigInt (scValToNative converts scvU64 → BigInt).
+      // Convert to Number for arithmetic; safe because Unix timestamps fit in
+      // a 53-bit JS integer (they won't exceed 2^53 until year 285428).
+      const initiatedAtRaw = recoveryState?.initiated_at;
+      if (initiatedAtRaw === undefined || initiatedAtRaw === null) {
+        throw new Error(
+          `P10: could not read initiated_at from pending recovery state. ` +
+            `recoveryState keys: ${Object.keys(recoveryState ?? {}).join(', ')}`,
+        );
       }
-      const initiatedAtN = Number(initiatedAt);
+      const initiatedAtN = Number(initiatedAtRaw); // BigInt → number
       const timelockEnd = initiatedAtN + 60;
 
       let elapsed = false;
@@ -2109,7 +2221,7 @@ async function main() {
   let anyFail = false;
   for (const c of _checks) {
     const pad = c.status.padEnd(8);
-    const detail = c.detail ? c.detail.slice(0, 100) : '';
+    const detail = c.detail ? truncateMessage(c.detail, TABLE_LIMIT) : '';
     log(`  ${c.id}   ${pad}  ${detail}`);
     if (c.status === 'FAIL') anyFail = true;
   }
